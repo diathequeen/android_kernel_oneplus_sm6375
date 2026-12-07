@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Copyright (c) 2012, 2021 The Linux Foundation. All rights reserved.
- * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2012, The Linux Foundation. All rights reserved.
  */
 
 #include <linux/acpi.h>
@@ -206,51 +205,6 @@ static int of_coresight_get_cpu(struct device *dev)
 }
 
 /*
- * of_coresight_secure: Check whether the device is a secure node
- *
- * Return true, it means this is a secure node.
- */
-bool of_coresight_secure_node(struct coresight_device *csdev)
-{
-	return of_property_read_bool(csdev->dev.parent->of_node,
-					"qcom,secure-component");
-}
-
-/*
- * of_coresight_get_csr_atid_offset: Get the csr atid register offset of a sink device.
- *
- * Returns the csr atid offset. If the result is less than zero, it means
- * failure.
- */
-int of_coresight_get_csr_atid_offset(struct coresight_device *csdev,
-				u32 *atid_offset)
-{
-	return of_property_read_u32(csdev->dev.parent->of_node,
-					"csr-atid-offset", atid_offset);
-}
-
-/*
- * of_coresight_get_atid_number: Get the atid number of a source device.
- *
- * Returns the number of the atid. If the result is less than zero, it means
- * failure.
- */
-int of_coresight_get_atid_number(struct coresight_device *csdev)
-{
-	return of_property_count_u32_elems(csdev->dev.parent->of_node, "atid");
-}
-
-/*
- * of_coresight_get_atid: Get the atid array of a source device.
- *
- * Returns 0 on success.
- */
-int of_coresight_get_atid(struct coresight_device *csdev, u32 *atid, int atid_num)
-{
-	return of_property_read_u32_array(csdev->dev.parent->of_node, "atid", atid, atid_num);
-}
-
-/*
  * of_coresight_parse_endpoint : Parse the given output endpoint @ep
  * and fill the connection information in @conn
  *
@@ -271,7 +225,6 @@ static int of_coresight_parse_endpoint(struct device *dev,
 	struct device *rdev = NULL;
 	struct fwnode_handle *rdev_fwnode;
 	struct coresight_connection *conn;
-	struct device_node *sn = NULL;
 
 	do {
 		/* Parse the local port details */
@@ -316,13 +269,6 @@ static int of_coresight_parse_endpoint(struct device *dev,
 		 */
 		conn->child_fwnode = fwnode_handle_get(rdev_fwnode);
 		conn->child_port = rendpoint.port;
-		conn->source_name = NULL;
-		sn = of_parse_phandle(ep, "source", 0);
-		if (sn) {
-			ret = of_property_read_string(sn,
-				"coresight-name", &conn->source_name);
-				of_node_put(sn);
-		}
 		/* Connection record updated */
 	} while (0);
 
@@ -574,19 +520,18 @@ static inline bool acpi_validate_dsd_graph(const union acpi_object *graph)
 
 /* acpi_get_dsd_graph	- Find the _DSD Graph property for the given device. */
 static const union acpi_object *
-acpi_get_dsd_graph(struct acpi_device *adev)
+acpi_get_dsd_graph(struct acpi_device *adev, struct acpi_buffer *buf)
 {
 	int i;
-	struct acpi_buffer buf = { ACPI_ALLOCATE_BUFFER };
 	acpi_status status;
 	const union acpi_object *dsd;
 
 	status = acpi_evaluate_object_typed(adev->handle, "_DSD", NULL,
-					    &buf, ACPI_TYPE_PACKAGE);
+					    buf, ACPI_TYPE_PACKAGE);
 	if (ACPI_FAILURE(status))
 		return NULL;
 
-	dsd = buf.pointer;
+	dsd = buf->pointer;
 
 	/*
 	 * _DSD property consists tuples { Prop_UUID, Package() }
@@ -637,12 +582,12 @@ acpi_validate_coresight_graph(const union acpi_object *cs_graph)
  * returns NULL.
  */
 static const union acpi_object *
-acpi_get_coresight_graph(struct acpi_device *adev)
+acpi_get_coresight_graph(struct acpi_device *adev, struct acpi_buffer *buf)
 {
 	const union acpi_object *graph_list, *graph;
 	int i, nr_graphs;
 
-	graph_list = acpi_get_dsd_graph(adev);
+	graph_list = acpi_get_dsd_graph(adev, buf);
 	if (!graph_list)
 		return graph_list;
 
@@ -742,18 +687,22 @@ static int acpi_coresight_parse_link(struct acpi_device *adev,
 static int acpi_coresight_parse_graph(struct acpi_device *adev,
 				      struct coresight_platform_data *pdata)
 {
-	int rc, i, nlinks;
+	int rc = 0;
+	int i, nlinks;
 	const union acpi_object *graph;
 	struct coresight_connection *conns, *ptr;
+	struct acpi_buffer buf = { ACPI_ALLOCATE_BUFFER, NULL };
 
 	pdata->nr_inport = pdata->nr_outport = 0;
-	graph = acpi_get_coresight_graph(adev);
-	if (!graph)
-		return -ENOENT;
+	graph = acpi_get_coresight_graph(adev, &buf);
+	if (!graph) {
+		rc = -ENOENT;
+		goto free;
+	}
 
 	nlinks = graph->package.elements[2].integer.value;
 	if (!nlinks)
-		return 0;
+		goto free;
 
 	/*
 	 * To avoid scanning the table twice (once for finding the number of
@@ -762,16 +711,20 @@ static int acpi_coresight_parse_graph(struct acpi_device *adev,
 	 * it to the pdata.
 	 */
 	conns = devm_kcalloc(&adev->dev, nlinks, sizeof(*conns), GFP_KERNEL);
-	if (!conns)
-		return -ENOMEM;
+	if (!conns) {
+		rc = -ENOMEM;
+		goto free;
+	}
 	ptr = conns;
 	for (i = 0; i < nlinks; i++) {
 		const union acpi_object *link = &graph->package.elements[3 + i];
 		int dir;
 
 		dir = acpi_coresight_parse_link(adev, link, ptr);
-		if (dir < 0)
-			return dir;
+		if (dir < 0) {
+			rc = dir;
+			goto free;
+		}
 
 		if (dir == ACPI_CORESIGHT_LINK_MASTER) {
 			if (ptr->outport >= pdata->nr_outport)
@@ -793,7 +746,7 @@ static int acpi_coresight_parse_graph(struct acpi_device *adev,
 
 	rc = coresight_alloc_conns(&adev->dev, pdata);
 	if (rc)
-		return rc;
+		goto free;
 
 	/* Copy the connection information to the final location */
 	for (i = 0; conns + i < ptr; i++) {
@@ -805,7 +758,14 @@ static int acpi_coresight_parse_graph(struct acpi_device *adev,
 	}
 
 	devm_kfree(&adev->dev, conns);
-	return 0;
+free:
+	/*
+	 * When ACPI fails to alloc a buffer, it will free the buffer
+	 * created via ACPI_ALLOCATE_BUFFER and set to NULL.
+	 * ACPI_FREE can handle NULL pointers, so free it directly.
+	 */
+	ACPI_FREE(buf.pointer);
+	return rc;
 }
 
 /*

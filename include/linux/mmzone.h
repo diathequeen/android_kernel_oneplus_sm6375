@@ -84,23 +84,6 @@ enum migratetype {
 	MIGRATE_TYPES
 };
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-enum ext_migratetype {
-	MIGRATE_TRIPORDER = 6,
-	MIGRATE_QUADORDER = 7,
-	EXT_MIGRATE_TYPES = 2
-};
-
-static inline bool is_migrate_ext(int mt)
-{
-	return mt == MIGRATE_TRIPORDER || mt == MIGRATE_QUADORDER;
-}
-
-#define for_each_ext_migratetype_order(order, type) \
-	for (order = 0; order < MAX_ORDER; order++) \
-		for (type = 0; type < EXT_MIGRATE_TYPES; type++)
-#endif
-
 /* In mm/page_alloc.c; keep in sync also with show_migration_types() there */
 extern const char * const migratetype_names[MIGRATE_TYPES];
 
@@ -145,31 +128,6 @@ struct free_area {
 	struct list_head	free_list[MIGRATE_TYPES];
 	unsigned long		nr_free;
 };
-
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-struct ext_free_area {
-	struct list_head	free_list[EXT_MIGRATE_TYPES];
-	unsigned long		nr_free;
-};
-
-extern unsigned long ext_mt_order3_nr_early;
-extern unsigned long ext_mt_order3_nr_later;
-extern unsigned long ext_mt_order4_nr_free;
-
-static inline struct page *get_page_from_ext_free_area(struct ext_free_area *area,
-					    int migratetype)
-{
-	return list_first_entry_or_null(&area->free_list[migratetype - MIGRATE_TRIPORDER],
-					struct page, lru);
-}
-
-static inline bool ext_free_area_empty(struct ext_free_area *area, int migratetype)
-{
-	return list_empty(&area->free_list[migratetype - MIGRATE_TRIPORDER]);
-}
-
-extern struct ext_free_area ext_free_area[MAX_ORDER];
-#endif
 
 static inline struct page *get_page_from_free_area(struct free_area *area,
 					    int migratetype)
@@ -566,27 +524,27 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw);
  * the old generation, is incremented when all its bins become empty.
  *
  * There are four operations:
- * 1. MEMCG_LRU_HEAD, which moves an memcg to the head of a random bin in its
+ * 1. MEMCG_LRU_HEAD, which moves a memcg to the head of a random bin in its
  *    current generation (old or young) and updates its "seg" to "head";
- * 2. MEMCG_LRU_TAIL, which moves an memcg to the tail of a random bin in its
+ * 2. MEMCG_LRU_TAIL, which moves a memcg to the tail of a random bin in its
  *    current generation (old or young) and updates its "seg" to "tail";
- * 3. MEMCG_LRU_OLD, which moves an memcg to the head of a random bin in the old
+ * 3. MEMCG_LRU_OLD, which moves a memcg to the head of a random bin in the old
  *    generation, updates its "gen" to "old" and resets its "seg" to "default";
- * 4. MEMCG_LRU_YOUNG, which moves an memcg to the tail of a random bin in the
+ * 4. MEMCG_LRU_YOUNG, which moves a memcg to the tail of a random bin in the
  *    young generation, updates its "gen" to "young" and resets its "seg" to
  *    "default".
  *
  * The events that trigger the above operations are:
  * 1. Exceeding the soft limit, which triggers MEMCG_LRU_HEAD;
- * 2. The first attempt to reclaim an memcg below low, which triggers
+ * 2. The first attempt to reclaim a memcg below low, which triggers
  *    MEMCG_LRU_TAIL;
- * 3. The first attempt to reclaim an memcg below reclaimable size threshold,
+ * 3. The first attempt to reclaim a memcg below reclaimable size threshold,
  *    which triggers MEMCG_LRU_TAIL;
- * 4. The second attempt to reclaim an memcg below reclaimable size threshold,
+ * 4. The second attempt to reclaim a memcg below reclaimable size threshold,
  *    which triggers MEMCG_LRU_YOUNG;
- * 5. Attempting to reclaim an memcg below min, which triggers MEMCG_LRU_YOUNG;
+ * 5. Attempting to reclaim a memcg below min, which triggers MEMCG_LRU_YOUNG;
  * 6. Finishing the aging on the eviction path, which triggers MEMCG_LRU_YOUNG;
- * 7. Offlining an memcg, which triggers MEMCG_LRU_OLD.
+ * 7. Offlining a memcg, which triggers MEMCG_LRU_OLD.
  *
  * Note that memcg LRU only applies to global reclaim, and the round-robin
  * incrementing of their max_seq counters ensures the eventual fairness to all

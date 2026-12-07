@@ -1031,6 +1031,9 @@ SYSCALL_DEFINE1(times, struct tms __user *, tbuf)
 #ifdef CONFIG_COMPAT
 static compat_clock_t clock_t_to_compat_clock_t(clock_t x)
 {
+	if (USER_HZ == COMPAT_USER_HZ)
+		return x;
+
 	return compat_jiffies_to_clock_t(clock_t_to_jiffies(x));
 }
 
@@ -1684,6 +1687,7 @@ SYSCALL_DEFINE4(prlimit64, pid_t, pid, unsigned int, resource,
 	struct rlimit old, new;
 	struct task_struct *tsk;
 	unsigned int checkflags = 0;
+	bool need_tasklist;
 	int ret;
 
 	if (old_rlim)
@@ -1710,8 +1714,25 @@ SYSCALL_DEFINE4(prlimit64, pid_t, pid, unsigned int, resource,
 	get_task_struct(tsk);
 	rcu_read_unlock();
 
-	ret = do_prlimit(tsk, resource, new_rlim ? &new : NULL,
-			old_rlim ? &old : NULL);
+	need_tasklist = !same_thread_group(tsk, current);
+	if (need_tasklist) {
+		/*
+		 * Ensure we can't race with group exit or de_thread(),
+		 * so tsk->group_leader can't be freed or changed until
+		 * read_unlock(tasklist_lock) below.
+		 */
+		read_lock(&tasklist_lock);
+		if (!pid_alive(tsk))
+			ret = -ESRCH;
+	}
+
+	if (!ret) {
+		ret = do_prlimit(tsk, resource, new_rlim ? &new : NULL,
+				old_rlim ? &old : NULL);
+	}
+
+	if (need_tasklist)
+		read_unlock(&tasklist_lock);
 
 	if (!ret && old_rlim) {
 		rlim_to_rlim64(&old, &old64);
@@ -2126,7 +2147,7 @@ static int prctl_set_auxv(struct mm_struct *mm, unsigned long addr,
 	BUILD_BUG_ON(sizeof(user_auxv) != sizeof(mm->saved_auxv));
 
 	task_lock(current);
-	memcpy(mm->saved_auxv, user_auxv, len);
+	memcpy(mm->saved_auxv, user_auxv, sizeof(user_auxv));
 	task_unlock(current);
 
 	return 0;
@@ -2332,9 +2353,6 @@ static int prctl_set_vma(unsigned long opt, unsigned long addr,
 	struct anon_vma_name *anon_name = NULL;
 	bool bypass = false;
 	int error;
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	enum chp_vma_type chp = CHP_VMA_NONE;
-#endif
 
 	switch (opt) {
 	case PR_SET_VMA_ANON_NAME:
@@ -2352,12 +2370,6 @@ static int prctl_set_vma(unsigned long opt, unsigned long addr,
 					return -EINVAL;
 				}
 			}
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-			chp = chp_handle_prctl_set_anon_name(uname, name,
-							     size);
-			if (chp != CHP_VMA_NONE)
-				name[0] = CHP_VMA_SPECIAL_CHAR;
-#endif
 			/* anon_vma has its own copy */
 			anon_name = anon_vma_name_alloc(name);
 			kfree(name);
@@ -2371,12 +2383,7 @@ static int prctl_set_vma(unsigned long opt, unsigned long addr,
 		if (bypass)
 			return error;
 		mmap_write_lock(mm);
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-		error = chp_madvise_set_anon_name(mm, addr, size, anon_name,
-						  chp);
-#else
 		error = madvise_set_anon_name(mm, addr, size, anon_name);
-#endif
 		mmap_write_unlock(mm);
 		anon_vma_name_put(anon_name);
 		break;

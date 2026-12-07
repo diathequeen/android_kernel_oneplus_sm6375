@@ -171,6 +171,12 @@ static int __init register_moveable_regions(void)
 	return 0;
 }
 
+static int __init early_hyp_lm_size_mb_cfg(char *arg)
+{
+	return kstrtoull(arg, 10, &kvm_nvhe_sym(hyp_lm_size_mb));
+}
+early_param("kvm-arm.hyp_lm_size_mb", early_hyp_lm_size_mb_cfg);
+
 void __init kvm_hyp_reserve(void)
 {
 	u64 hyp_mem_pages = 0;
@@ -343,7 +349,7 @@ int pkvm_create_hyp_vm(struct kvm *host_kvm)
 void pkvm_destroy_hyp_vm(struct kvm *host_kvm)
 {
 	struct kvm_pinned_page *ppage;
-	struct mm_struct *mm = current->mm;
+	struct mm_struct *mm = host_kvm->mm;
 	struct rb_node *node;
 
 	if (!host_kvm->arch.pkvm.handle)
@@ -402,7 +408,7 @@ static int rb_ppage_cmp(const void *key, const struct rb_node *node)
 void pkvm_host_reclaim_page(struct kvm *host_kvm, phys_addr_t ipa)
 {
 	struct kvm_pinned_page *ppage;
-	struct mm_struct *mm = current->mm;
+	struct mm_struct *mm = host_kvm->mm;
 	struct rb_node *node;
 
 	write_lock(&host_kvm->mmu_lock);
@@ -518,7 +524,7 @@ static int __init finalize_pkvm(void)
 {
 	int ret;
 
-	if (!is_protected_kvm_enabled()) {
+	if (!is_protected_kvm_enabled() || !is_kvm_arm_initialised()) {
 		pkvm_firmware_rmem_clear();
 		return 0;
 	}

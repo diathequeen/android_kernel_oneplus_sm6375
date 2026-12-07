@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Copyright (c) 2020, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022, Qualcomm Innovation Center, Inc. All rights reserved.
+ *
  */
 
 #include <linux/device.h>
@@ -11,6 +11,7 @@
 #include <linux/of_platform.h>
 #include <dt-bindings/interconnect/qcom,sm8150.h>
 
+#include "bcm-voter.h"
 #include "icc-rpmh.h"
 #include "sm8150.h"
 
@@ -415,130 +416,101 @@ static struct qcom_icc_bcm * const aggre1_noc_bcms[] = {
 	&bcm_sn3,
 };
 
-static struct qcom_icc_node *aggre1_noc_nodes[] = {
+static struct qcom_icc_node * const aggre1_noc_nodes[] = {
 	[MASTER_A1NOC_CFG] = &qhm_a1noc_cfg,
 	[MASTER_QUP_0] = &qhm_qup0,
 	[MASTER_EMAC] = &xm_emac,
 	[MASTER_UFS_MEM] = &xm_ufs_mem,
-	[MASTER_USB3_0] = &xm_usb3_0,
+	[MASTER_USB3] = &xm_usb3_0,
 	[MASTER_USB3_1] = &xm_usb3_1,
-	[SLAVE_A1NOC_SNOC] = &qns_a1noc_snoc,
+	[A1NOC_SNOC_SLV] = &qns_a1noc_snoc,
 	[SLAVE_SERVICE_A1NOC] = &srvc_aggre1_noc,
 };
 
-static char *aggre1_noc_voters[] = {
-	"hlos",
-};
-
-static struct qcom_icc_desc sm8150_aggre1_noc = {
-	.config = &icc_regmap_config,
+static const struct qcom_icc_desc sm8150_aggre1_noc = {
 	.nodes = aggre1_noc_nodes,
 	.num_nodes = ARRAY_SIZE(aggre1_noc_nodes),
 	.bcms = aggre1_noc_bcms,
 	.num_bcms = ARRAY_SIZE(aggre1_noc_bcms),
-	.voters = aggre1_noc_voters,
-	.num_voters = ARRAY_SIZE(aggre1_noc_voters),
 };
 
-static struct qcom_icc_bcm *aggre2_noc_bcms[] = {
+static struct qcom_icc_bcm * const aggre2_noc_bcms[] = {
 	&bcm_ce0,
 	&bcm_qup0,
-	&bcm_sn3,
 	&bcm_sn14,
-	&bcm_ip0,
+	&bcm_sn3,
 };
 
-static struct qcom_icc_node *aggre2_noc_nodes[] = {
+static struct qcom_icc_node * const aggre2_noc_nodes[] = {
 	[MASTER_A2NOC_CFG] = &qhm_a2noc_cfg,
 	[MASTER_QDSS_BAM] = &qhm_qdss_bam,
 	[MASTER_QSPI] = &qhm_qspi,
 	[MASTER_QUP_1] = &qhm_qup1,
 	[MASTER_QUP_2] = &qhm_qup2,
+	[MASTER_SENSORS_AHB] = &qhm_sensorss_ahb,
 	[MASTER_TSIF] = &qhm_tsif,
 	[MASTER_CNOC_A2NOC] = &qnm_cnoc,
-	[MASTER_CRYPTO] = &qxm_crypto,
+	[MASTER_CRYPTO_CORE_0] = &qxm_crypto,
 	[MASTER_IPA] = &qxm_ipa,
-	[MASTER_PCIE_0] = &xm_pcie3_0,
+	[MASTER_PCIE] = &xm_pcie3_0,
 	[MASTER_PCIE_1] = &xm_pcie3_1,
 	[MASTER_QDSS_ETR] = &xm_qdss_etr,
 	[MASTER_SDCC_2] = &xm_sdc2,
 	[MASTER_SDCC_4] = &xm_sdc4,
-	[MASTER_SENSORS_AHB] = &qhm_sensorss_ahb,
-	[SLAVE_A2NOC_SNOC] = &qns_a2noc_snoc,
+	[A2NOC_SNOC_SLV] = &qns_a2noc_snoc,
 	[SLAVE_ANOC_PCIE_GEM_NOC] = &qns_pcie_mem_noc,
 	[SLAVE_SERVICE_A2NOC] = &srvc_aggre2_noc,
 };
 
-static char *aggre2_noc_voters[] = {
-	"hlos",
-};
-
-static struct qcom_icc_desc sm8150_aggre2_noc = {
-	.config = &icc_regmap_config,
+static const struct qcom_icc_desc sm8150_aggre2_noc = {
 	.nodes = aggre2_noc_nodes,
 	.num_nodes = ARRAY_SIZE(aggre2_noc_nodes),
 	.bcms = aggre2_noc_bcms,
 	.num_bcms = ARRAY_SIZE(aggre2_noc_bcms),
-	.voters = aggre2_noc_voters,
-	.num_voters = ARRAY_SIZE(aggre2_noc_voters),
 };
 
-static struct qcom_icc_bcm *camnoc_virt_bcms[] = {
+static struct qcom_icc_bcm * const camnoc_virt_bcms[] = {
 	&bcm_mm1,
 };
 
-static struct qcom_icc_node *camnoc_virt_nodes[] = {
+static struct qcom_icc_node * const camnoc_virt_nodes[] = {
 	[MASTER_CAMNOC_HF0_UNCOMP] = &qxm_camnoc_hf0_uncomp,
 	[MASTER_CAMNOC_HF1_UNCOMP] = &qxm_camnoc_hf1_uncomp,
 	[MASTER_CAMNOC_SF_UNCOMP] = &qxm_camnoc_sf_uncomp,
 	[SLAVE_CAMNOC_UNCOMP] = &qns_camnoc_uncomp,
 };
 
-static char *camnoc_virt_voters[] = {
-	"hlos",
-};
-
-static struct qcom_icc_desc sm8150_camnoc_virt = {
-	.config = &icc_regmap_config,
+static const struct qcom_icc_desc sm8150_camnoc_virt = {
 	.nodes = camnoc_virt_nodes,
 	.num_nodes = ARRAY_SIZE(camnoc_virt_nodes),
 	.bcms = camnoc_virt_bcms,
 	.num_bcms = ARRAY_SIZE(camnoc_virt_bcms),
-	.voters = camnoc_virt_voters,
-	.num_voters = ARRAY_SIZE(camnoc_virt_voters),
 };
 
-static struct qcom_icc_bcm *compute_noc_bcms[] = {
+static struct qcom_icc_bcm * const compute_noc_bcms[] = {
 	&bcm_co0,
 	&bcm_co1,
 };
 
-static struct qcom_icc_node *compute_noc_nodes[] = {
+static struct qcom_icc_node * const compute_noc_nodes[] = {
 	[MASTER_NPU] = &qnm_npu,
 	[SLAVE_CDSP_MEM_NOC] = &qns_cdsp_mem_noc,
 };
 
-static char *compute_noc_voters[] = {
-	"hlos",
-};
-
-static struct qcom_icc_desc sm8150_compute_noc = {
-	.config = &icc_regmap_config,
+static const struct qcom_icc_desc sm8150_compute_noc = {
 	.nodes = compute_noc_nodes,
 	.num_nodes = ARRAY_SIZE(compute_noc_nodes),
 	.bcms = compute_noc_bcms,
 	.num_bcms = ARRAY_SIZE(compute_noc_bcms),
-	.voters = compute_noc_voters,
-	.num_voters = ARRAY_SIZE(compute_noc_voters),
 };
 
-static struct qcom_icc_bcm *config_noc_bcms[] = {
+static struct qcom_icc_bcm * const config_noc_bcms[] = {
 	&bcm_cn0,
 };
 
-static struct qcom_icc_node *config_noc_nodes[] = {
+static struct qcom_icc_node * const config_noc_nodes[] = {
 	[MASTER_SPDM] = &qhm_spdm,
-	[MASTER_SNOC_CNOC] = &qnm_snoc,
+	[SNOC_CNOC_MAS] = &qnm_snoc,
 	[MASTER_QDSS_DAP] = &xm_qdss_dap,
 	[SLAVE_A1NOC_CFG] = &qhs_a1_noc_cfg,
 	[SLAVE_A2NOC_CFG] = &qhs_a2_noc_cfg,
@@ -556,7 +528,7 @@ static struct qcom_icc_node *config_noc_nodes[] = {
 	[SLAVE_DISPLAY_CFG] = &qhs_display_cfg,
 	[SLAVE_EMAC_CFG] = &qhs_emac_cfg,
 	[SLAVE_GLM] = &qhs_glm,
-	[SLAVE_GFX3D_CFG] = &qhs_gpuss_cfg,
+	[SLAVE_GRAPHICS_3D_CFG] = &qhs_gpuss_cfg,
 	[SLAVE_IMEM_CFG] = &qhs_imem_cfg,
 	[SLAVE_IPA_CFG] = &qhs_ipa,
 	[SLAVE_CNOC_MNOC_CFG] = &qhs_mnoc_cfg,
@@ -585,7 +557,7 @@ static struct qcom_icc_node *config_noc_nodes[] = {
 	[SLAVE_TSIF] = &qhs_tsif,
 	[SLAVE_UFS_CARD_CFG] = &qhs_ufs_card_cfg,
 	[SLAVE_UFS_MEM_CFG] = &qhs_ufs_mem_cfg,
-	[SLAVE_USB3_0] = &qhs_usb3_0,
+	[SLAVE_USB3] = &qhs_usb3_0,
 	[SLAVE_USB3_1] = &qhs_usb3_1,
 	[SLAVE_VENUS_CFG] = &qhs_venus_cfg,
 	[SLAVE_VSENSE_CTRL_CFG] = &qhs_vsense_ctrl_cfg,
@@ -593,63 +565,47 @@ static struct qcom_icc_node *config_noc_nodes[] = {
 	[SLAVE_SERVICE_CNOC] = &srvc_cnoc,
 };
 
-static char *config_noc_voters[] = {
-	"hlos",
-};
-
-static struct qcom_icc_desc sm8150_config_noc = {
-	.config = &icc_regmap_config,
+static const struct qcom_icc_desc sm8150_config_noc = {
 	.nodes = config_noc_nodes,
 	.num_nodes = ARRAY_SIZE(config_noc_nodes),
 	.bcms = config_noc_bcms,
 	.num_bcms = ARRAY_SIZE(config_noc_bcms),
-	.voters = config_noc_voters,
-	.num_voters = ARRAY_SIZE(config_noc_voters),
 };
 
-static struct qcom_icc_bcm *dc_noc_bcms[] = {
+static struct qcom_icc_bcm * const dc_noc_bcms[] = {
 };
 
-static struct qcom_icc_node *dc_noc_nodes[] = {
+static struct qcom_icc_node * const dc_noc_nodes[] = {
 	[MASTER_CNOC_DC_NOC] = &qhm_cnoc_dc_noc,
 	[SLAVE_LLCC_CFG] = &qhs_llcc,
 	[SLAVE_GEM_NOC_CFG] = &qhs_memnoc,
 };
 
-static char *dc_noc_voters[] = {
-	"hlos",
-};
-
-static struct qcom_icc_desc sm8150_dc_noc = {
-	.config = &icc_regmap_config,
+static const struct qcom_icc_desc sm8150_dc_noc = {
 	.nodes = dc_noc_nodes,
 	.num_nodes = ARRAY_SIZE(dc_noc_nodes),
 	.bcms = dc_noc_bcms,
 	.num_bcms = ARRAY_SIZE(dc_noc_bcms),
-	.voters = dc_noc_voters,
-	.num_voters = ARRAY_SIZE(dc_noc_voters),
 };
 
-static struct qcom_icc_bcm *gem_noc_bcms[] = {
+static struct qcom_icc_bcm * const gem_noc_bcms[] = {
 	&bcm_sh0,
 	&bcm_sh2,
 	&bcm_sh3,
 	&bcm_sh4,
 	&bcm_sh5,
-	&bcm_mm1,
-	&bcm_sh0_disp,
 };
 
-static struct qcom_icc_node *gem_noc_nodes[] = {
-	[MASTER_APPSS_PROC] = &acm_apps,
+static struct qcom_icc_node * const gem_noc_nodes[] = {
+	[MASTER_AMPSS_M0] = &acm_apps,
 	[MASTER_GPU_TCU] = &acm_gpu_tcu,
 	[MASTER_SYS_TCU] = &acm_sys_tcu,
 	[MASTER_GEM_NOC_CFG] = &qhm_gemnoc_cfg,
 	[MASTER_COMPUTE_NOC] = &qnm_cmpnoc,
-	[MASTER_GFX3D] = &qnm_gpu,
+	[MASTER_GRAPHICS_3D] = &qnm_gpu,
 	[MASTER_MNOC_HF_MEM_NOC] = &qnm_mnoc_hf,
 	[MASTER_MNOC_SF_MEM_NOC] = &qnm_mnoc_sf,
-	[MASTER_ANOC_PCIE_GEM_NOC] = &qnm_pcie,
+	[MASTER_GEM_NOC_PCIE_SNOC] = &qnm_pcie,
 	[MASTER_SNOC_GC_MEM_NOC] = &qnm_snoc_gc,
 	[MASTER_SNOC_SF_MEM_NOC] = &qnm_snoc_sf,
 	[MASTER_ECC] = &qxm_ecc,
@@ -658,73 +614,46 @@ static struct qcom_icc_node *gem_noc_nodes[] = {
 	[SLAVE_GEM_NOC_SNOC] = &qns_gem_noc_snoc,
 	[SLAVE_LLCC] = &qns_llcc,
 	[SLAVE_SERVICE_GEM_NOC] = &srvc_gemnoc,
-	[MASTER_MNOC_HF_MEM_NOC_DISP] = &qnm_mnoc_hf_disp,
-	[MASTER_MNOC_SF_MEM_NOC_DISP] = &qnm_mnoc_sf_disp,
-	[SLAVE_LLCC_DISP] = &qns_llcc_disp,
 };
 
-static char *gem_noc_voters[] = {
-	"hlos",
-	"disp",
-};
-
-static struct qcom_icc_desc sm8150_gem_noc = {
-	.config = &icc_regmap_config,
+static const struct qcom_icc_desc sm8150_gem_noc = {
 	.nodes = gem_noc_nodes,
 	.num_nodes = ARRAY_SIZE(gem_noc_nodes),
 	.bcms = gem_noc_bcms,
 	.num_bcms = ARRAY_SIZE(gem_noc_bcms),
-	.voters = gem_noc_voters,
-	.num_voters = ARRAY_SIZE(gem_noc_voters),
 };
 
 static struct qcom_icc_bcm * const mc_virt_bcms[] = {
 	&bcm_acv,
 	&bcm_mc0,
-	&bcm_acv_disp,
-	&bcm_mc0_disp,
 };
 
-static struct qcom_icc_node *mc_virt_nodes[] = {
+static struct qcom_icc_node * const mc_virt_nodes[] = {
 	[MASTER_LLCC] = &llcc_mc,
-	[SLAVE_EBI1] = &ebi,
-	[MASTER_LLCC_DISP] = &llcc_mc_disp,
-	[SLAVE_EBI1_DISP] = &ebi_disp,
+	[SLAVE_EBI_CH0] = &ebi,
 };
 
-static char *mc_virt_voters[] = {
-	"hlos",
-	"disp",
-};
-
-static struct qcom_icc_desc sm8150_mc_virt = {
-	.config = &icc_regmap_config,
+static const struct qcom_icc_desc sm8150_mc_virt = {
 	.nodes = mc_virt_nodes,
 	.num_nodes = ARRAY_SIZE(mc_virt_nodes),
 	.bcms = mc_virt_bcms,
 	.num_bcms = ARRAY_SIZE(mc_virt_bcms),
-	.voters = mc_virt_voters,
-	.num_voters = ARRAY_SIZE(mc_virt_voters),
 };
 
-static struct qcom_icc_bcm *mmss_noc_bcms[] = {
+static struct qcom_icc_bcm * const mmss_noc_bcms[] = {
 	&bcm_mm0,
 	&bcm_mm1,
 	&bcm_mm2,
 	&bcm_mm3,
-	&bcm_mm0_disp,
-	&bcm_mm1_disp,
-	&bcm_mm2_disp,
-	&bcm_mm3_disp,
 };
 
-static struct qcom_icc_node *mmss_noc_nodes[] = {
+static struct qcom_icc_node * const mmss_noc_nodes[] = {
 	[MASTER_CNOC_MNOC_CFG] = &qhm_mnoc_cfg,
 	[MASTER_CAMNOC_HF0] = &qxm_camnoc_hf0,
 	[MASTER_CAMNOC_HF1] = &qxm_camnoc_hf1,
 	[MASTER_CAMNOC_SF] = &qxm_camnoc_sf,
-	[MASTER_MDP0] = &qxm_mdp0,
-	[MASTER_MDP1] = &qxm_mdp1,
+	[MASTER_MDP_PORT0] = &qxm_mdp0,
+	[MASTER_MDP_PORT1] = &qxm_mdp1,
 	[MASTER_ROTATOR] = &qxm_rot,
 	[MASTER_VIDEO_P0] = &qxm_venus0,
 	[MASTER_VIDEO_P1] = &qxm_venus1,
@@ -732,54 +661,41 @@ static struct qcom_icc_node *mmss_noc_nodes[] = {
 	[SLAVE_MNOC_SF_MEM_NOC] = &qns2_mem_noc,
 	[SLAVE_MNOC_HF_MEM_NOC] = &qns_mem_noc_hf,
 	[SLAVE_SERVICE_MNOC] = &srvc_mnoc,
-	[MASTER_MDP0_DISP] = &qxm_mdp0_disp,
-	[MASTER_MDP1_DISP] = &qxm_mdp1_disp,
-	[MASTER_ROTATOR_DISP] = &qxm_rot_disp,
-	[SLAVE_MNOC_SF_MEM_NOC_DISP] = &qns2_mem_noc_disp,
-	[SLAVE_MNOC_HF_MEM_NOC_DISP] = &qns_mem_noc_hf_disp,
 };
 
-static char *mmss_noc_voters[] = {
-	"hlos",
-	"disp",
-};
-
-static struct qcom_icc_desc sm8150_mmss_noc = {
-	.config = &icc_regmap_config,
+static const struct qcom_icc_desc sm8150_mmss_noc = {
 	.nodes = mmss_noc_nodes,
 	.num_nodes = ARRAY_SIZE(mmss_noc_nodes),
 	.bcms = mmss_noc_bcms,
 	.num_bcms = ARRAY_SIZE(mmss_noc_bcms),
-	.voters = mmss_noc_voters,
-	.num_voters = ARRAY_SIZE(mmss_noc_voters),
 };
 
-static struct qcom_icc_bcm *system_noc_bcms[] = {
+static struct qcom_icc_bcm * const system_noc_bcms[] = {
 	&bcm_sn0,
 	&bcm_sn1,
+	&bcm_sn11,
+	&bcm_sn12,
+	&bcm_sn15,
 	&bcm_sn2,
 	&bcm_sn3,
 	&bcm_sn4,
 	&bcm_sn5,
 	&bcm_sn8,
 	&bcm_sn9,
-	&bcm_sn11,
-	&bcm_sn12,
-	&bcm_sn15,
 };
 
-static struct qcom_icc_node *system_noc_nodes[] = {
+static struct qcom_icc_node * const system_noc_nodes[] = {
 	[MASTER_SNOC_CFG] = &qhm_snoc_cfg,
-	[MASTER_A1NOC_SNOC] = &qnm_aggre1_noc,
-	[MASTER_A2NOC_SNOC] = &qnm_aggre2_noc,
+	[A1NOC_SNOC_MAS] = &qnm_aggre1_noc,
+	[A2NOC_SNOC_MAS] = &qnm_aggre2_noc,
 	[MASTER_GEM_NOC_SNOC] = &qnm_gemnoc,
 	[MASTER_PIMEM] = &qxm_pimem,
 	[MASTER_GIC] = &xm_gic,
 	[SLAVE_APPSS] = &qhs_apss,
-	[SLAVE_SNOC_CNOC] = &qns_cnoc,
+	[SNOC_CNOC_SLV] = &qns_cnoc,
 	[SLAVE_SNOC_GEM_NOC_GC] = &qns_gemnoc_gc,
 	[SLAVE_SNOC_GEM_NOC_SF] = &qns_gemnoc_sf,
-	[SLAVE_IMEM] = &qxs_imem,
+	[SLAVE_OCIMEM] = &qxs_imem,
 	[SLAVE_PIMEM] = &qxs_pimem,
 	[SLAVE_SERVICE_SNOC] = &srvc_snoc,
 	[SLAVE_PCIE_0] = &xs_pcie_0,
@@ -788,52 +704,33 @@ static struct qcom_icc_node *system_noc_nodes[] = {
 	[SLAVE_TCU] = &xs_sys_tcu_cfg,
 };
 
-static char *system_noc_voters[] = {
-	"hlos",
-};
-
-static struct qcom_icc_desc sm8150_system_noc = {
-	.config = &icc_regmap_config,
+static const struct qcom_icc_desc sm8150_system_noc = {
 	.nodes = system_noc_nodes,
 	.num_nodes = ARRAY_SIZE(system_noc_nodes),
 	.bcms = system_noc_bcms,
 	.num_bcms = ARRAY_SIZE(system_noc_bcms),
-	.voters = system_noc_voters,
-	.num_voters = ARRAY_SIZE(system_noc_voters),
-};
-
-static int qnoc_sm8150_restore(struct device *dev)
-{
-	struct platform_device *pdev = to_platform_device(dev);
-	struct qcom_icc_provider *qp = platform_get_drvdata(pdev);
-
-	return qcom_icc_rpmh_configure_qos(qp);
-}
-
-static const struct dev_pm_ops qnoc_sm8150_pm_ops = {
-	.restore = qnoc_sm8150_restore,
 };
 
 static const struct of_device_id qnoc_of_match[] = {
-	{ .compatible = "qcom,sm8150-aggre1_noc",
+	{ .compatible = "qcom,sm8150-aggre1-noc",
 	  .data = &sm8150_aggre1_noc},
-	{ .compatible = "qcom,sm8150-aggre2_noc",
+	{ .compatible = "qcom,sm8150-aggre2-noc",
 	  .data = &sm8150_aggre2_noc},
-	{ .compatible = "qcom,sm8150-camnoc_virt",
+	{ .compatible = "qcom,sm8150-camnoc-virt",
 	  .data = &sm8150_camnoc_virt},
-	{ .compatible = "qcom,sm8150-compute_noc",
+	{ .compatible = "qcom,sm8150-compute-noc",
 	  .data = &sm8150_compute_noc},
-	{ .compatible = "qcom,sm8150-config_noc",
+	{ .compatible = "qcom,sm8150-config-noc",
 	  .data = &sm8150_config_noc},
-	{ .compatible = "qcom,sm8150-dc_noc",
+	{ .compatible = "qcom,sm8150-dc-noc",
 	  .data = &sm8150_dc_noc},
-	{ .compatible = "qcom,sm8150-gem_noc",
+	{ .compatible = "qcom,sm8150-gem-noc",
 	  .data = &sm8150_gem_noc},
 	{ .compatible = "qcom,sm8150-mc-virt",
 	  .data = &sm8150_mc_virt},
-	{ .compatible = "qcom,sm8150-mmss_noc",
+	{ .compatible = "qcom,sm8150-mmss-noc",
 	  .data = &sm8150_mmss_noc},
-	{ .compatible = "qcom,sm8150-system_noc",
+	{ .compatible = "qcom,sm8150-system-noc",
 	  .data = &sm8150_system_noc},
 	{ }
 };
@@ -845,11 +742,9 @@ static struct platform_driver qnoc_driver = {
 	.driver = {
 		.name = "qnoc-sm8150",
 		.of_match_table = qnoc_of_match,
-		.pm = &qnoc_sm8150_pm_ops,
-		.sync_state = qcom_icc_rpmh_sync_state,
 	},
 };
 module_platform_driver(qnoc_driver);
 
-MODULE_DESCRIPTION("SM8150 NoC driver");
+MODULE_DESCRIPTION("Qualcomm SM8150 NoC driver");
 MODULE_LICENSE("GPL v2");

@@ -5,13 +5,6 @@
 #
 mainmenu "Linux/$(ARCH) $(KERNELVERSION) Kernel Configuration"
 
-
-config OPLUS_SYSTEM_KERNEL_QCOM
-  bool "config oplus system feature "
-  default y
-  help
-          define this config to Distinguish between qcom and mtk platform
-
 source "scripts/Kconfig.include"
 
 source "init/Kconfig"
@@ -40,5 +33,3 @@ source "Documentation/Kconfig"
 
 # ANDROID: Set KCONFIG_EXT_PREFIX to decend into an external project.
 source "$(KCONFIG_EXT_PREFIX)Kconfig.ext"
-
-source "kernel/sched/walt/Kconfig"

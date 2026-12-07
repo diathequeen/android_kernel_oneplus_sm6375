@@ -138,14 +138,12 @@ enum pageflags {
 #ifdef CONFIG_KASAN_HW_TAGS
 	PG_skip_kasan_poison,
 #endif
-#ifdef CONFIG_BLOCKIO_UX_OPT
-	PG_protect,
-#endif
 #ifdef CONFIG_64BIT
 	PG_oem_reserved_1,
 	PG_oem_reserved_2,
 	PG_oem_reserved_3,
 	PG_oem_reserved_4,
+	PG_oem_reserved_5,
 #endif
 	__NR_PAGEFLAGS,
 
@@ -479,9 +477,6 @@ static inline int TestClearPage##uname(struct page *page) { return 0; }
 #define TESTSCFLAG_FALSE(uname, lname)					\
 	TESTSETFLAG_FALSE(uname, lname) TESTCLEARFLAG_FALSE(uname, lname)
 
-#ifdef CONFIG_BLOCKIO_UX_OPT
-__PAGEFLAG(Protect, protect, PF_NO_TAIL)
-#endif
 __PAGEFLAG(Locked, locked, PF_NO_TAIL)
 PAGEFLAG(Waiters, waiters, PF_ONLY_HEAD)
 PAGEFLAG(Error, error, PF_NO_TAIL) TESTCLEARFLAG(Error, error, PF_NO_TAIL)

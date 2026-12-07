@@ -250,6 +250,8 @@ struct mem_cgroup *vmpressure_to_memcg(struct vmpressure *vmpr)
 	return container_of(vmpr, struct mem_cgroup, vmpressure);
 }
 
+#define SEQ_BUF_SIZE SZ_4K
+
 #ifdef CONFIG_MEMCG_KMEM
 static DEFINE_SPINLOCK(objcg_lock);
 
@@ -622,7 +624,7 @@ static inline void memcg_rstat_updated(struct mem_cgroup *memcg, int val)
 	if (!val)
 		return;
 
-	cgroup_rstat_updated(memcg->css.cgroup, smp_processor_id());
+	__cgroup_rstat_updated(memcg->css.cgroup, smp_processor_id());
 
 	x = __this_cpu_add_return(stats_updates, abs(val));
 	if (x > MEMCG_CHARGE_BATCH) {
@@ -704,7 +706,6 @@ static const unsigned int memcg_vm_event_stat[] = {
 #endif
 };
 
-
 #define NR_MEMCG_EVENTS ARRAY_SIZE(memcg_vm_event_stat)
 static int mem_cgroup_events_index[NR_VM_EVENT_ITEMS] __read_mostly;
 
@@ -770,6 +771,7 @@ void __mod_memcg_state(struct mem_cgroup *memcg, int idx, int val)
 	memcg_rstat_updated(memcg, val);
 }
 
+/* idx can be of type enum memcg_stat_item or node_stat_item. */
 static unsigned long memcg_page_state_local(struct mem_cgroup *memcg, int idx)
 {
 	long x = 0;
@@ -784,36 +786,13 @@ static unsigned long memcg_page_state_local(struct mem_cgroup *memcg, int idx)
 	return x;
 }
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-struct mem_cgroup_per_node *chp_lruvec_to_memcg_pn(struct lruvec *lruvec)
-{
-	struct deferred_split *ds_queue = NULL;
-	struct mem_cgroup *memcg = NULL;
-	struct mem_cgroup_per_node *pn = NULL;
-	struct chp_lruvec *chp_lruvec = NULL;
-
-	chp_lruvec = container_of(lruvec, struct chp_lruvec, lruvec);
-	ds_queue = chp_lruvec->ds;
-	memcg = container_of(ds_queue, struct mem_cgroup, deferred_split_queue);
-	pn = memcg->nodeinfo[0];
-
-	CHP_BUG_ON((!ds_queue || !memcg || !pn));
-	return pn;
-}
-#endif
-
 void __mod_memcg_lruvec_state(struct lruvec *lruvec, enum node_stat_item idx,
 			      int val)
 {
 	struct mem_cgroup_per_node *pn;
 	struct mem_cgroup *memcg;
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-	if (is_chp_lruvec(lruvec))
-		pn = chp_lruvec_to_memcg_pn(lruvec);
-	else
-#endif
-		pn = container_of(lruvec, struct mem_cgroup_per_node, lruvec);
+	pn = container_of(lruvec, struct mem_cgroup_per_node, lruvec);
 	memcg = pn->memcg;
 
 	/*
@@ -886,12 +865,7 @@ void __mod_lruvec_page_state(struct page *page, enum node_stat_item idx,
 		return;
 	}
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-	if (ContPteExtLRUHugePageHead(page))
-		lruvec = mem_cgroup_chp_lruvec(memcg, pgdat);
-	else
-#endif
-		lruvec = mem_cgroup_lruvec(memcg, pgdat);
+	lruvec = mem_cgroup_lruvec(memcg, pgdat);
 	__mod_lruvec_state(lruvec, idx, val);
 	rcu_read_unlock();
 }
@@ -915,7 +889,6 @@ void __mod_lruvec_kmem_state(void *p, enum node_stat_item idx, int val)
 	if (!memcg) {
 		__mod_node_page_state(pgdat, idx, val);
 	} else {
-		/* FIXME: chp lruvec no care! */
 		lruvec = mem_cgroup_lruvec(memcg, pgdat);
 		__mod_lruvec_state(lruvec, idx, val);
 	}
@@ -1228,6 +1201,7 @@ out_unlock:
 
 	return memcg;
 }
+EXPORT_SYMBOL_GPL(mem_cgroup_iter);
 
 /**
  * mem_cgroup_iter_break - abort a hierarchy walk prematurely
@@ -1335,46 +1309,6 @@ void lruvec_memcg_debug(struct lruvec *lruvec, struct folio *folio)
 }
 #endif
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-struct lruvec *mem_cgroup_chp_page_lruvec(struct page *page, struct pglist_data *pgdat)
-{
-	struct mem_cgroup *memcg;
-	struct chp_lruvec *chp_lruvec;
-	struct lruvec *lruvec;
-
-	if (mem_cgroup_disabled()) {
-		chp_lruvec = (struct chp_lruvec *)pgdat->deferred_split_queue.split_queue_len;
-		lruvec = &chp_lruvec->lruvec;
-		CHP_BUG_ON(!lruvec);
-		goto out;
-	}
-
-	memcg = page_memcg(page);
-	/*
-	 * Swapcache readahead pages are added to the LRU - and
-	 * possibly migrated - before they are charged.
-	 */
-	if (!memcg)
-		memcg = root_mem_cgroup;
-
-	CHP_BUG_ON(MAX_NUMNODES > 1);
-	chp_lruvec = (struct chp_lruvec *)memcg->deferred_split_queue.split_queue_len;
-	CHP_BUG_ON(!chp_lruvec);
-	lruvec = &chp_lruvec->lruvec;
-	CHP_BUG_ON(!lruvec);
-out:
-	/*
-	 * Since a node can be onlined after the mem_cgroup was created,
-	 * we have to be prepared to initialize lruvec->zone here;
-	 * and if offlined then reonlined, we need to reinitialize it.
-	 */
-	if (unlikely(lruvec->pgdat != pgdat))
-		lruvec->pgdat = pgdat;
-
-	return lruvec;
-}
-#endif /* defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU */
-
 /**
  * folio_lruvec_lock - Lock the lruvec for a folio.
  * @folio: Pointer to the folio.
@@ -1465,18 +1399,8 @@ void mem_cgroup_update_lru_size(struct lruvec *lruvec, enum lru_list lru,
 	if (mem_cgroup_disabled())
 		return;
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-	if (is_chp_lruvec(lruvec)) {
-		struct chp_lruvec *chp_lruvec = NULL;
-
-		chp_lruvec = container_of(lruvec, struct chp_lruvec, lruvec);
-		lru_size = &chp_lruvec->lru_zone_size[zid][lru];
-	} else
-#endif
-	{
-		mz = container_of(lruvec, struct mem_cgroup_per_node, lruvec);
-		lru_size = &mz->lru_zone_size[zid][lru];
-	}
+	mz = container_of(lruvec, struct mem_cgroup_per_node, lruvec);
+	lru_size = &mz->lru_zone_size[zid][lru];
 
 	if (nr_pages < 0)
 		*lru_size += nr_pages;
@@ -1735,7 +1659,7 @@ void mem_cgroup_print_oom_context(struct mem_cgroup *memcg, struct task_struct *
 void mem_cgroup_print_oom_meminfo(struct mem_cgroup *memcg)
 {
 	/* Use static buffer, for the caller is holding oom_lock. */
-	static char buf[PAGE_SIZE];
+	static char buf[SEQ_BUF_SIZE];
 
 	lockdep_assert_held(&oom_lock);
 
@@ -1758,7 +1682,7 @@ void mem_cgroup_print_oom_meminfo(struct mem_cgroup *memcg)
 	pr_info("Memory cgroup stats for ");
 	pr_cont_cgroup_path(memcg->css.cgroup);
 	pr_cont(":");
-	memory_stat_format(memcg, buf, sizeof(buf));
+	memory_stat_format(memcg, buf, SEQ_BUF_SIZE);
 	pr_info("%s", buf);
 }
 
@@ -2509,7 +2433,10 @@ static void high_work_func(struct work_struct *work)
 	struct mem_cgroup *memcg;
 
 	memcg = container_of(work, struct mem_cgroup, high_work);
+	if (!css_tryget_online(&memcg->css))
+		return;
 	reclaim_high(memcg, MEMCG_CHARGE_BATCH, GFP_KERNEL);
+	css_put(&memcg->css);
 }
 
 /*
@@ -2662,6 +2589,7 @@ void mem_cgroup_handle_over_high(gfp_t gfp_mask)
 	int nr_retries = MAX_RECLAIM_RETRIES;
 	struct mem_cgroup *memcg;
 	bool in_retry = false;
+	bool record_psi = false;
 
 	if (likely(!nr_pages))
 		return;
@@ -2724,9 +2652,12 @@ retry_reclaim:
 	 * schedule_timeout_killable sets TASK_KILLABLE). This means we don't
 	 * need to account for any ill-begotten jiffies to pay them off later.
 	 */
-	psi_memstall_enter(&pflags);
+	trace_android_vh_mem_cgroup_handle_over_high(&record_psi);
+	if (record_psi)
+		psi_memstall_enter(&pflags);
 	schedule_timeout_killable(penalty_jiffies);
-	psi_memstall_leave(&pflags);
+	if (record_psi)
+		psi_memstall_leave(&pflags);
 
 out:
 	css_put(&memcg->css);
@@ -2745,10 +2676,11 @@ static int try_charge_memcg(struct mem_cgroup *memcg, gfp_t gfp_mask,
 	bool drained = false;
 	bool raised_max_event = false;
 	unsigned long pflags;
+	int ret = 0;
 
 retry:
 	if (consume_stock(memcg, nr_pages))
-		return 0;
+		return ret;
 
 	if (!do_memsw_account() ||
 	    page_counter_try_charge(&memcg->memsw, batch, &counter)) {
@@ -2780,6 +2712,19 @@ retry:
 		goto nomem;
 
 	if (!gfpflags_allow_blocking(gfp_mask))
+		goto nomem;
+
+	/*
+	 * OOM victim still needs to charge memory to exit. OOM reaper should
+	 * help but it might fail on mmap_lock contention. If the victim is a
+	 * large thread group then all exiting threads might compete on oom_lock
+	 * just to learn that there is nothing really killable anymore. Bail
+	 * out early and fail the charge to expedite their exit. They are
+	 * considered fully reclaimed by the oom reaper and they shouldn't
+	 * contribute further charges.
+	 */
+	if (tsk_is_oom_victim(current) &&
+	    test_bit(MMF_OOM_SKIP, &current->signal->oom_mm->flags))
 		goto nomem;
 
 	memcg_memory_event(mem_over_limit, MEMCG_MAX);
@@ -2847,16 +2792,11 @@ nomem:
 	 * put the burden of reclaim on regular allocation requests
 	 * and let these go through as privileged allocations.
 	 */
-	if (!(gfp_mask & (__GFP_NOFAIL | __GFP_HIGH)))
-		return -ENOMEM;
+	if (!(gfp_mask & (__GFP_NOFAIL | __GFP_HIGH))) {
+		ret = -ENOMEM;
+		goto out;
+	}
 force:
-	/*
-	 * If the allocation has to be enforced, don't forget to raise
-	 * a MEMCG_MAX event.
-	 */
-	if (!raised_max_event)
-		memcg_memory_event(mem_over_limit, MEMCG_MAX);
-
 	/*
 	 * The allocation either can't fail or will lead to more memory
 	 * being freed very soon.  Allow memory usage go over the limit
@@ -2866,7 +2806,15 @@ force:
 	if (do_memsw_account())
 		page_counter_charge(&memcg->memsw, nr_pages);
 
-	return 0;
+out:
+	/*
+	 * Don't forget to raise a MEMCG_MAX event for forced or rejected
+	 * requests.
+	 */
+	if (!raised_max_event)
+		memcg_memory_event(mem_over_limit, MEMCG_MAX);
+
+	return ret;
 
 done_restock:
 	if (batch > nr_pages)
@@ -2919,7 +2867,7 @@ done_restock:
 	    gfpflags_allow_blocking(gfp_mask)) {
 		mem_cgroup_handle_over_high(gfp_mask);
 	}
-	return 0;
+	return ret;
 }
 
 static inline int try_charge(struct mem_cgroup *memcg, gfp_t gfp_mask,
@@ -3787,8 +3735,31 @@ enum {
 	RES_LIMIT,
 	RES_MAX_USAGE,
 	RES_FAILCNT,
-	RES_SOFT_LIMIT,
 };
+
+static u64 mem_cgroup_soft_limit_read(struct cgroup_subsys_state *css,
+				      struct cftype *cft)
+{
+	return (u64)PAGE_COUNTER_MAX * PAGE_SIZE;
+}
+
+static ssize_t mem_cgroup_soft_limit_write(struct kernfs_open_file *of,
+					   char *buf, size_t nbytes, loff_t off)
+{
+	unsigned long nr_pages;
+	int ret;
+
+	ret = page_counter_memparse(strstrip(buf), "-1", &nr_pages);
+	if (ret)
+		return ret;
+
+	pr_warn_once("soft_limit_in_bytes is deprecated and will be removed. "
+		     "Writing any value to this file has no effect. "
+		     "Please report your usecase to linux-mm@kvack.org if you "
+		     "depend on this functionality.\n");
+
+	return nbytes;
+}
 
 static u64 mem_cgroup_read_u64(struct cgroup_subsys_state *css,
 			       struct cftype *cft)
@@ -3826,8 +3797,6 @@ static u64 mem_cgroup_read_u64(struct cgroup_subsys_state *css,
 		return (u64)counter->watermark * PAGE_SIZE;
 	case RES_FAILCNT:
 		return counter->failcnt;
-	case RES_SOFT_LIMIT:
-		return (u64)memcg->soft_limit * PAGE_SIZE;
 	default:
 		BUG();
 	}
@@ -3968,14 +3937,6 @@ static ssize_t mem_cgroup_write(struct kernfs_open_file *of,
 			break;
 		}
 		break;
-	case RES_SOFT_LIMIT:
-		if (IS_ENABLED(CONFIG_PREEMPT_RT)) {
-			ret = -EOPNOTSUPP;
-		} else {
-			memcg->soft_limit = nr_pages;
-			ret = 0;
-		}
-		break;
 	}
 	return ret ?: nbytes;
 }
@@ -4062,7 +4023,6 @@ static int mem_cgroup_move_charge_write(struct cgroup_subsys_state *css,
 static unsigned long mem_cgroup_node_nr_lru_pages(struct mem_cgroup *memcg,
 				int nid, unsigned int lru_mask, bool tree)
 {
-	/* FIXME: chp lruvec to do! */
 	struct lruvec *lruvec = mem_cgroup_lruvec(memcg, NODE_DATA(nid));
 	unsigned long nr = 0;
 	enum lru_list lru;
@@ -4264,106 +4224,6 @@ static int memcg_stat_show(struct seq_file *m, void *v)
 
 	return 0;
 }
-
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-static char *chp_lru_text[NR_LRU_LISTS] = {
-	"inactive_anon",
-	"active_anon",
-	"inactive_file",
-	"active_file",
-	"unevictable",
-};
-
-static char *chp_lru_stat_format(struct mem_cgroup *memcg,
-		struct mem_cgroup_per_node *mz,
-		struct chp_lruvec *chp_lruvec)
-{
-	int i;
-	int zid, lru;
-	int proportion[2] = { 0 };
-	struct seq_buf s;
-	unsigned long lru_size;
-	unsigned long total_lru_size[2][NR_LRU_LISTS] = { 0 };
-	unsigned long total_size[2] = { 0 };
-	unsigned long memcg_total_lru_size[NR_LRU_LISTS] = { 0 };
-	unsigned long memcg_total_size = 0;
-	pg_data_t *pgdat = NODE_DATA(0);
-
-
-	seq_buf_init(&s, kmalloc(PAGE_SIZE, GFP_KERNEL), PAGE_SIZE);
-	if (!s.buffer)
-		return NULL;
-
-	for (i = 0; i < 2; i++) {
-		seq_buf_printf(&s, "-------------------- %s LRU --------------------\n", i ? "NORMAL" : "CHP");
-		seq_buf_printf(&s, "TOTAL LRU STAT\n");
-		for (lru = 0; lru < NR_LRU_LISTS; lru++) {
-			lru_size = 0;
-			for (zid = 0; zid < MAX_NR_ZONES; zid++) {
-				lru_size += i ? READ_ONCE(mz->lru_zone_size[zid][lru]) :
-					READ_ONCE(chp_lruvec->lru_zone_size[zid][lru]);
-			}
-			total_lru_size[i][lru] = lru_size;
-			memcg_total_lru_size[lru] += lru_size;
-			total_size[i] += lru_size;
-			seq_buf_printf(&s, "  LRU %s: %lu\n", chp_lru_text[lru], lru_size);
-		}
-
-		seq_buf_printf(&s, "ZONES LRU STAT\n");
-		for (zid = 0; zid < MAX_NR_ZONES; zid++) {
-			seq_buf_printf(&s, "  ZONE %s:\n", pgdat->node_zones[zid].name);
-			for (lru = 0; lru < NR_LRU_LISTS; lru++) {
-				seq_buf_printf(&s, "    LRU %s: %lu\n", chp_lru_text[lru],
-						i ? READ_ONCE(mz->lru_zone_size[zid][lru]) :
-						READ_ONCE(chp_lruvec->lru_zone_size[zid][lru]));
-			}
-		}
-	}
-
-	seq_buf_printf(&s, "-------------------- MEMCG TOTAOL LRU --------------------\n");
-	for (lru = 0; lru < NR_LRU_LISTS; lru++) {
-		memcg_total_size += memcg_total_lru_size[lru];
-		proportion[0] = (total_lru_size[0][lru] * 100) / memcg_total_lru_size[lru];
-		proportion[1] = (total_lru_size[1][lru] * 100) / memcg_total_lru_size[lru];
-
-		seq_buf_printf(&s, "LRU %s: %lu(page) %lu(Byte)  proportion-> %d%% chp, %d%% normal\n",
-				chp_lru_text[lru], memcg_total_lru_size[lru],
-				memcg_total_lru_size[lru] * PAGE_SIZE,
-				proportion[0], proportion[1]);
-	}
-	seq_buf_printf(&s, "memcg total size:%lu(page) %lu(Byte) \n",
-		       memcg_total_size, memcg_total_size * PAGE_SIZE);
-	seq_buf_printf(&s, "  chp total size:%lu(page) %lu(Byte) proportion-> %lu%%\n",
-		       total_size[0], total_size[0] * PAGE_SIZE, (total_size[0] * 100) / memcg_total_size);
-	seq_buf_printf(&s, "  normal total size:%lu(page) %lu(Byte) proportion-> %lu%%\n",
-		       total_size[1], total_size[1] * PAGE_SIZE, (total_size[1] * 100) / memcg_total_size);
-
-	/* The above should easily fit into one page */
-	WARN_ON_ONCE(seq_buf_has_overflowed(&s));
-
-	return s.buffer;
-}
-
-int chp_lru_stat_show(struct seq_file *m, void *v)
-{
-	struct mem_cgroup *memcg = mem_cgroup_from_seq(m);
-	struct mem_cgroup_per_node *mz;
-	struct chp_lruvec *chp_lruvec;
-	char *buf;
-
-	CHP_BUG_ON(MAX_NUMNODES > 1);
-	mz = memcg->nodeinfo[0];
-	chp_lruvec = (struct chp_lruvec *)memcg->deferred_split_queue.split_queue_len;
-
-	buf = chp_lru_stat_format(memcg, mz, chp_lruvec);
-	if (!buf)
-		return -ENOMEM;
-	seq_puts(m, buf);
-	kfree(buf);
-
-	return 0;
-}
-#endif /* defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU */
 
 static u64 mem_cgroup_swappiness_read(struct cgroup_subsys_state *css,
 				      struct cftype *cft)
@@ -5225,9 +5085,8 @@ static struct cftype mem_cgroup_legacy_files[] = {
 	},
 	{
 		.name = "soft_limit_in_bytes",
-		.private = MEMFILE_PRIVATE(_MEM, RES_SOFT_LIMIT),
-		.write = mem_cgroup_write,
-		.read_u64 = mem_cgroup_read_u64,
+		.write = mem_cgroup_soft_limit_write,
+		.read_u64 = mem_cgroup_soft_limit_read,
 	},
 	{
 		.name = "failcnt",
@@ -5239,12 +5098,6 @@ static struct cftype mem_cgroup_legacy_files[] = {
 		.name = "stat",
 		.seq_show = memcg_stat_show,
 	},
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-	{
-		.name = "chp_lru_stat",
-		.seq_show = chp_lru_stat_show,
-	},
-#endif
 	{
 		.name = "force_empty",
 		.write = mem_cgroup_force_empty_write,
@@ -5471,28 +5324,6 @@ static int alloc_mem_cgroup_per_node_info(struct mem_cgroup *memcg, int node)
 	return 0;
 }
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-static int memcg_init_chp_lruvec(struct mem_cgroup *memcg)
-{
-	struct deferred_split *ds_queue = &memcg->deferred_split_queue;
-	struct chp_lruvec *chp_lruvec = NULL;
-	struct lruvec *lruvec = NULL;
-
-	chp_lruvec = kzalloc(sizeof(struct chp_lruvec), GFP_KERNEL);
-	if (!chp_lruvec)
-		return -ENOMEM;
-
-	lruvec = &chp_lruvec->lruvec;
-	lruvec_init(lruvec);
-	set_bit(LRUVEC_FOR_CHP, &lruvec->flags);
-
-	ds_queue->split_queue_len = (unsigned long)chp_lruvec;
-	chp_lruvec->ds = ds_queue;
-
-	return 0;
-}
-#endif
-
 static void free_mem_cgroup_per_node_info(struct mem_cgroup *memcg, int node)
 {
 	struct mem_cgroup_per_node *pn = memcg->nodeinfo[node];
@@ -5511,9 +5342,6 @@ static void __mem_cgroup_free(struct mem_cgroup *memcg)
 	trace_android_vh_mem_cgroup_free(memcg);
 	for_each_node(node)
 		free_mem_cgroup_per_node_info(memcg, node);
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-	kfree((void *)memcg->deferred_split_queue.split_queue_len);
-#endif
 	kfree(memcg->vmstats);
 	free_percpu(memcg->vmstats_percpu);
 	kfree(memcg);
@@ -5578,19 +5406,9 @@ static struct mem_cgroup *mem_cgroup_alloc(void)
 			__WB_COMPLETION_INIT(&memcg_cgwb_frn_waitq);
 #endif
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-	CHP_BUG_ON(MAX_NUMNODES > 1);
-
-	if (memcg_init_chp_lruvec(memcg)) {
-		pr_err("@@@%s:%d comm:%s pid:%d -> fail to memcg_init_chp_lruvec!@\n",
-			__func__, __LINE__, current->comm, current->pid);
-		goto fail;
-	}
-#else
 	spin_lock_init(&memcg->deferred_split_queue.split_queue_lock);
 	INIT_LIST_HEAD(&memcg->deferred_split_queue.split_queue);
 	memcg->deferred_split_queue.split_queue_len = 0;
-#endif /* !(defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU) */
 #endif
 	spin_lock(&memcg_idr_lock);
 	idr_replace(&mem_cgroup_idr, memcg, memcg->id.id);
@@ -5699,6 +5517,8 @@ static void mem_cgroup_css_offline(struct cgroup_subsys_state *css)
 
 	page_counter_set_min(&memcg->memory, 0);
 	page_counter_set_low(&memcg->memory, 0);
+	page_counter_set_high(&memcg->memory, PAGE_COUNTER_MAX);
+	page_counter_set_high(&memcg->swap, PAGE_COUNTER_MAX);
 
 	memcg_offline_kmem(memcg);
 	reparent_shrinker_deferred(memcg);
@@ -6006,16 +5826,8 @@ int mem_cgroup_move_account(struct page *page,
 		goto out_unlock;
 
 	pgdat = folio_pgdat(folio);
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-	if (ContPteExtLRUHugePageHead(page)) {
-		from_vec = mem_cgroup_chp_lruvec(from, pgdat);
-		to_vec = mem_cgroup_chp_lruvec(to, pgdat);
-	} else
-#endif
-	{
-		from_vec = mem_cgroup_lruvec(from, pgdat);
-		to_vec = mem_cgroup_lruvec(to, pgdat);
-	}
+	from_vec = mem_cgroup_lruvec(from, pgdat);
+	to_vec = mem_cgroup_lruvec(to, pgdat);
 
 	folio_memcg_lock(folio);
 
@@ -6056,6 +5868,12 @@ int mem_cgroup_move_account(struct page *page,
 		}
 	}
 
+#ifdef CONFIG_SWAP
+	if (folio_test_swapcache(folio)) {
+		__mod_lruvec_state(from_vec, NR_SWAPCACHE, -nr_pages);
+		__mod_lruvec_state(to_vec, NR_SWAPCACHE, nr_pages);
+	}
+#endif
 	if (folio_test_writeback(folio)) {
 		__mod_lruvec_state(from_vec, NR_WRITEBACK, -nr_pages);
 		__mod_lruvec_state(to_vec, NR_WRITEBACK, nr_pages);
@@ -6702,6 +6520,9 @@ static ssize_t memory_high_write(struct kernfs_open_file *of,
 		unsigned long nr_pages = page_counter_read(&memcg->memory);
 		unsigned long reclaimed;
 
+		if (high != READ_ONCE(memcg->memory.high))
+			break;
+
 		if (nr_pages <= high)
 			break;
 
@@ -6749,6 +6570,9 @@ static ssize_t memory_max_write(struct kernfs_open_file *of,
 
 	for (;;) {
 		unsigned long nr_pages = page_counter_read(&memcg->memory);
+
+		if (max != READ_ONCE(memcg->memory.max))
+			break;
 
 		if (nr_pages <= max)
 			break;
@@ -6809,11 +6633,11 @@ static int memory_events_local_show(struct seq_file *m, void *v)
 static int memory_stat_show(struct seq_file *m, void *v)
 {
 	struct mem_cgroup *memcg = mem_cgroup_from_seq(m);
-	char *buf = kmalloc(PAGE_SIZE, GFP_KERNEL);
+	char *buf = kmalloc(SEQ_BUF_SIZE, GFP_KERNEL);
 
 	if (!buf)
 		return -ENOMEM;
-	memory_stat_format(memcg, buf, PAGE_SIZE);
+	memory_stat_format(memcg, buf, SEQ_BUF_SIZE);
 	seq_puts(m, buf);
 	kfree(buf);
 	return 0;
@@ -6844,7 +6668,6 @@ static int memory_numa_stat_show(struct seq_file *m, void *v)
 			u64 size;
 			struct lruvec *lruvec;
 
-			/* FIXME: chp lruvec no care! */
 			lruvec = mem_cgroup_lruvec(memcg, NODE_DATA(nid));
 			size = lruvec_page_state_output(lruvec,
 							memory_stats[i].idx);
@@ -6981,12 +6804,6 @@ static struct cftype memory_files[] = {
 		.name = "stat",
 		.seq_show = memory_stat_show,
 	},
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-	{
-		.name = "chp_lru_stat",
-		.seq_show = chp_lru_stat_show,
-	},
-#endif
 #ifdef CONFIG_NUMA
 	{
 		.name = "numa_stat",
@@ -7791,10 +7608,6 @@ void __mem_cgroup_uncharge_swap(swp_entry_t entry, unsigned int nr_pages)
 long mem_cgroup_get_nr_swap_pages(struct mem_cgroup *memcg)
 {
 	long nr_swap_pages = get_nr_swap_pages();
-
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	CHP_BUG_ON(!memcg);
-#endif
 
 	if (mem_cgroup_disabled() || do_memsw_account())
 		return nr_swap_pages;

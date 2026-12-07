@@ -72,9 +72,6 @@
 
 #undef CREATE_TRACE_POINTS
 #include <trace/hooks/vmscan.h>
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-#include <trace/hooks/mm.h>
-#endif
 
 #undef CREATE_TRACE_POINTS
 #include <trace/hooks/mm.h>
@@ -1346,6 +1343,7 @@ static int __remove_mapping(struct address_space *mapping, struct folio *folio,
 	BUG_ON(!folio_test_locked(folio));
 	BUG_ON(mapping != folio_mapping(folio));
 
+	trace_android_vh_remove_mapping(mapping, folio, reclaimed);
 	if (!folio_test_swapcache(folio))
 		spin_lock(&mapping->host->i_lock);
 	xa_lock_irq(&mapping->i_pages);
@@ -1386,11 +1384,10 @@ static int __remove_mapping(struct address_space *mapping, struct folio *folio,
 	if (folio_test_swapcache(folio)) {
 		swp_entry_t swap = folio_swap_entry(folio);
 
-		/* get a shadow entry before mem_cgroup_swapout() clears folio_memcg() */
 		if (reclaimed && !mapping_exiting(mapping))
 			shadow = workingset_eviction(folio, target_memcg);
-		mem_cgroup_swapout(folio, swap);
 		__delete_from_swap_cache(folio, swap, shadow);
+		mem_cgroup_swapout(folio, swap);
 		xa_unlock_irq(&mapping->i_pages);
 		put_swap_folio(folio, swap);
 	} else {
@@ -1432,6 +1429,7 @@ cannot_free:
 	xa_unlock_irq(&mapping->i_pages);
 	if (!folio_test_swapcache(folio))
 		spin_unlock(&mapping->host->i_lock);
+	trace_android_vh_remove_mapping_failed(mapping, folio, reclaimed);
 	return 0;
 }
 
@@ -1483,6 +1481,12 @@ enum folio_references {
 	FOLIOREF_ACTIVATE,
 };
 
+static inline bool is_exec_file_folio(struct folio *folio,
+		vm_flags_t vm_flags)
+{
+	return (vm_flags & VM_EXEC) && folio_is_file_lru(folio);
+}
+
 static enum folio_references folio_check_references(struct folio *folio,
 						  struct scan_control *sc)
 {
@@ -1518,6 +1522,14 @@ static enum folio_references folio_check_references(struct folio *folio,
 	if (referenced_ptes == -1)
 		return FOLIOREF_KEEP;
 
+#ifdef CONFIG_64BIT
+	if (lru_gen_enabled() &&
+	    test_and_clear_bit(PG_oem_reserved_5, folio_flags(folio, 0))) {
+		folio_set_workingset(folio);
+		return FOLIOREF_ACTIVATE;
+	}
+#endif
+
 	if (referenced_ptes) {
 		/*
 		 * All mapped folios start out with page table
@@ -1541,7 +1553,7 @@ static enum folio_references folio_check_references(struct folio *folio,
 		/*
 		 * Activate file-backed executable folios after first usage.
 		 */
-		if ((vm_flags & VM_EXEC) && folio_is_file_lru(folio))
+		if (is_exec_file_folio(folio, vm_flags))
 			return FOLIOREF_ACTIVATE;
 
 		return FOLIOREF_KEEP;
@@ -1691,9 +1703,6 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
 	unsigned int pgactivate = 0;
 	bool do_demote_pass;
 	struct swap_iocb *plug = NULL;
-#ifdef CONFIG_BLOCKIO_UX_OPT
-	bool avail_is_low = mem_available_is_low();
-#endif
 
 	memset(stat, 0, sizeof(*stat));
 	cond_resched();
@@ -1706,33 +1715,17 @@ retry:
 		enum folio_references references = FOLIOREF_RECLAIM;
 		bool dirty, writeback;
 		unsigned int nr_pages;
+		bool activate = false;
+		bool keep = false;
+		bool bypass = false;
 
 		cond_resched();
 
 		folio = lru_to_folio(folio_list);
 		list_del(&folio->lru);
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-		CHP_BUG_ON(sc->gfp_mask & POOL_USER_ALLOC_MASK &&
-			   !ContPteExtLRUHugeFolio(folio));
-#endif
 		if (!folio_trylock(folio))
 			goto keep;
-
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-		CHP_BUG_ON(PageCont(folio_page(folio, 0)) &&
-			   !ContPteHugeFolio(folio));
-
-		/*
-		 * because we don't split file-thp during reclamation, we have to
-		 * keep double mapped pages but they are quite few
-		 */
-		if (ContPteHugeFolio(folio) &&
-		    ContPteHugeFolioDoubleMap(folio)) {
-			pr_debug("Shrink_page:Skip doublemap pages in memory reclamation- page:%p\n", folio_page(folio, 0));
-			goto keep_locked;
-		}
-#endif
 
 		VM_BUG_ON_FOLIO(folio_test_active(folio), folio);
 
@@ -1758,6 +1751,15 @@ retry:
 		 * folios if the tail of the LRU is all dirty unqueued folios.
 		 */
 		folio_check_dirty_writeback(folio, &dirty, &writeback);
+
+		trace_android_vh_shrink_folio_list(folio, dirty, writeback,
+				&activate, &keep);
+		if (activate)
+			goto activate_locked;
+
+		if (keep)
+			goto keep_locked;
+
 		if (dirty || writeback)
 			stat->nr_dirty += nr_pages;
 
@@ -1860,10 +1862,6 @@ retry:
 		if (!ignore_references)
 			references = folio_check_references(folio, sc);
 
-#ifdef CONFIG_BLOCKIO_UX_OPT
-		if (should_be_protect(folio, avail_is_low))
-			references = FOLIOREF_ACTIVATE;
-#endif
 		switch (references) {
 		case FOLIOREF_ACTIVATE:
 			goto activate_locked;
@@ -1901,12 +1899,6 @@ retry:
 					/* cannot split folio, skip it */
 					if (!can_split_folio(folio, NULL))
 						goto activate_locked;
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-					/* FIXME: move the related APIs to folio */
-					if (ContPteHugeFolio(folio) &&
-					    ContPteHugeFolioDoubleMap(folio))
-						goto activate_locked;
-#else
 					/*
 					 * Split folios without a PMD map right
 					 * away. Chances are some or all of the
@@ -1916,23 +1908,10 @@ retry:
 					    split_folio_to_list(folio,
 								folio_list))
 						goto activate_locked;
-#endif
 				}
 				if (!add_to_swap(folio)) {
-#ifndef CONFIG_CONT_PTE_HUGEPAGE
 					if (!folio_test_large(folio))
 						goto activate_locked_split;
-
-#else
-					/*
-					 * FIXME: For cont-pte hugepages, if swap fails to be added,
-					 * we do not split them. However, if the swap partition is
-					 * fragmented, there are no consecutive 16 slots, splitting
-					 * into small pages may reclaim more memory?
-					 */
-					goto activate_locked;
-#endif
-
 					/* Fallback to swap normal pages */
 					if (split_folio_to_list(folio,
 								folio_list))
@@ -1945,14 +1924,9 @@ retry:
 				}
 			}
 		} else if (folio_test_swapbacked(folio) &&
-				folio_test_large(folio)) {
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-			if (!ContPteHugeFolio(folio) &&
-			    split_folio_to_list(folio, folio_list))
-#else
+			   folio_test_large(folio)) {
 			/* Split shmem folio */
 			if (split_folio_to_list(folio, folio_list))
-#endif
 				goto keep_locked;
 		}
 
@@ -1977,13 +1951,6 @@ retry:
 			if (folio_test_pmd_mappable(folio))
 				flags |= TTU_SPLIT_HUGE_PMD;
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-			/* FIXME: don't split cont_pte during reclamation */
-			if (ContPteHugeFolio(folio))
-				flags |= TTU_SPLIT_HUGE_PMD;
-
-			if (!(ContPteHugeFolio(folio) && ContPteHugeFolioDoubleMap(folio)))
-#endif
 			if (!ignore_references)
 				trace_android_vh_folio_trylock_set(folio);
 			try_to_unmap(folio, flags);
@@ -2057,8 +2024,10 @@ retry:
 			case PAGE_SUCCESS:
 				stat->nr_pageout += nr_pages;
 
-				if (folio_test_writeback(folio))
+				if (folio_test_writeback(folio)) {
+					trace_android_vh_handle_folio_writeback(folio, &bypass);
 					goto keep;
+				}
 				if (folio_test_dirty(folio))
 					goto keep;
 
@@ -2155,18 +2124,11 @@ free_it:
 		 */
 		trace_android_vh_folio_trylock_clear(folio);
 		if (unlikely(folio_test_large(folio))) {
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-			if (sc->gfp_mask & POOL_USER_ALLOC_MASK &&
-			    ContPteExtLRUHugeFolio(folio))
-				pr_debug_ratelimited("@%s:%d page:%lx comm:%s pid:%d nr_reclaimed:%d @\n",
-						__func__, __LINE__, (unsigned long)folio_page(folio, 0),
-						current->comm,
-						current->pid,
-						nr_reclaimed);
-#endif
+			try_to_unmap_flush();
 			destroy_large_folio(folio);
-		} else
+		} else {
 			list_add(&folio->lru, &free_folios);
+		}
 		continue;
 
 activate_locked_split:
@@ -2185,6 +2147,10 @@ activate_locked:
 			folio_free_swap(folio);
 		VM_BUG_ON_FOLIO(folio_test_active(folio), folio);
 		if (!folio_test_mlocked(folio)) {
+			bool skip = false;
+			trace_android_vh_folio_skip_activate(folio, &skip);
+			if (skip)
+				goto keep_locked;
 			int type = folio_is_file_lru(folio);
 			folio_set_active(folio);
 			stat->nr_activate[type] += nr_pages;
@@ -2193,7 +2159,9 @@ activate_locked:
 keep_locked:
 		folio_unlock(folio);
 keep:
-		list_add(&folio->lru, &ret_folios);
+		trace_android_vh_adjust_nr_reclaimed(folio, &nr_reclaimed);
+		if (!bypass)
+			list_add(&folio->lru, &ret_folios);
 		VM_BUG_ON_FOLIO(folio_test_lru(folio) ||
 				folio_test_unevictable(folio), folio);
 	}
@@ -2298,18 +2266,9 @@ static __always_inline void update_lru_sizes(struct lruvec *lruvec,
  */
 static bool skip_cma(struct folio *folio, struct scan_control *sc)
 {
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	/*
-	 * if skip cma in shrink_inactive_list which would not isolate cma
-	 * page. much threads would stuck in too_many_isolated and no chance
-	 * to tigger lmkd or oom killer.
-	 */
-	return false;
-#else
 	return !current_is_kswapd() &&
 			gfp_migratetype(sc->gfp_mask) != MIGRATE_MOVABLE &&
 			get_pageblock_migratetype(&folio->page) == MIGRATE_CMA;
-#endif
 }
 #else
 static bool skip_cma(struct folio *folio, struct scan_control *sc)
@@ -2351,9 +2310,6 @@ static unsigned long isolate_lru_folios(unsigned long nr_to_scan,
 	unsigned long skipped = 0;
 	unsigned long scan, total_scan, nr_pages;
 	LIST_HEAD(folios_skipped);
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-	bool chp_reclaim = !!(sc->gfp_mask & POOL_USER_ALLOC_MASK);
-#endif
 
 	total_scan = 0;
 	scan = 0;
@@ -2366,22 +2322,6 @@ static unsigned long isolate_lru_folios(unsigned long nr_to_scan,
 
 		nr_pages = folio_nr_pages(folio);
 		total_scan += nr_pages;
-
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-		if ((chp_reclaim && !ContPteExtLRUHugeFolio(folio)) ||
-				(!chp_reclaim && ContPteExtLRUHugeFolio(folio)) ||
-				(chp_reclaim && !is_chp_lruvec(lruvec)) ||
-				(!chp_reclaim && is_chp_lruvec(lruvec))) {
-			pr_err("@@@%s:%d comm:%s pid:%d nr_to_reclaim:%ld nr_scanned:%ld nr_reclaimed:%ld"
-					"lruvec:%lx is_chp_lruvec:%d lru:%d  ContPteExtLRUHugeFolio:%d POOL_USER_ALLOC:%d @\n",
-					__func__, __LINE__, current->comm, current->pid, sc->nr_to_reclaim, sc->nr_scanned,
-					sc->nr_reclaimed, (unsigned long)lruvec, is_chp_lruvec(lruvec), lru, ContPteExtLRUHugeFolio(folio),
-					chp_reclaim);
-			CHP_BUG_ON_EMERGENCY(1);
-		}
-
-		CHP_BUG_ON(chp_reclaim && sc->order != HPAGE_CONT_PTE_ORDER);
-#endif
 
 		if (folio_zonenum(folio) > sc->reclaim_idx ||
 				skip_cma(folio, sc)) {
@@ -2493,6 +2433,7 @@ int folio_isolate_lru(struct folio *folio)
 
 	return ret;
 }
+EXPORT_SYMBOL_GPL(folio_isolate_lru);
 
 /*
  * A direct reclaimer may isolate SWAP_CLUSTER_MAX pages from the LRU list and
@@ -2635,9 +2576,6 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 	enum vm_event_item item;
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 	bool stalled = false;
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-	bool chp_reclaim = !!(sc->gfp_mask & POOL_USER_ALLOC_MASK);
-#endif
 
 	while (unlikely(too_many_isolated(pgdat, file, sc))) {
 		if (stalled)
@@ -2649,18 +2587,10 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 
 		/* We are about to die and free our memory. Return now. */
 		if (fatal_signal_pending(current))
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-			return chp_reclaim ?  CHP_SWAP_CLUSTER_MAX : SWAP_CLUSTER_MAX;
-#else
 			return SWAP_CLUSTER_MAX;
-#endif
 	}
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-	/* compound pages like cont_pte have got LRU drained in lru_cache_add */
-	if (!chp_reclaim)
-#endif
-		lru_add_drain();
+	lru_add_drain();
 
 	spin_lock_irq(&lruvec->lru_lock);
 
@@ -2769,9 +2699,6 @@ static void shrink_active_list(unsigned long nr_to_scan,
 	unsigned nr_rotated = 0;
 	int file = is_file_lru(lru);
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
-#ifdef CONFIG_BLOCKIO_UX_OPT
-	bool avail_is_low = mem_available_is_low();
-#endif
 	int should_protect = 0;
 	bool bypass = false;
 
@@ -2801,10 +2728,7 @@ static void shrink_active_list(unsigned long nr_to_scan,
 			folio_putback_lru(folio);
 			continue;
 		}
-#ifdef CONFIG_BLOCKIO_UX_OPT
-		if (folio_mapcount(folio) >= 20)
-			goto skip_folio_referenced;
-#endif
+
 		if (unlikely(buffer_heads_over_limit)) {
 			if (folio_needs_release(folio) &&
 			    folio_trylock(folio)) {
@@ -2812,26 +2736,6 @@ static void shrink_active_list(unsigned long nr_to_scan,
 				folio_unlock(folio);
 			}
 		}
-#ifdef CONFIG_BLOCKIO_UX_OPT
-		if (should_be_protect(folio, avail_is_low)) {
-			nr_rotated += folio_nr_pages(folio);
-			list_add(&folio->lru, &l_active);
-			continue;
-		}
-#endif
-
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-		{
-			struct page *page = folio_page(folio, 0);
-
-			if (ContPteHugePageSkipMassiveMapped(page))
-				goto skip_folio_referenced;
-
-			/* DoubleMap page don't make page_referenced */
-			if (ContPteHugePageHead(page) && PageDoubleMap(page))
-				goto skip_folio_referenced;
-		}
-#endif
 
 #ifdef CONFIG_ANDROID_VENDOR_OEM_DATA
 		trace_android_vh_page_should_be_protected(folio, sc->nr_scanned,
@@ -2861,11 +2765,15 @@ static void shrink_active_list(unsigned long nr_to_scan,
 			 * IO, plus JVM can create lots of anon VM_EXEC folios,
 			 * so we ignore them here.
 			 */
-			if ((vm_flags & VM_EXEC) && folio_is_file_lru(folio)) {
+			if (is_exec_file_folio(folio, vm_flags)) {
+				bool bypass = false;
 				trace_android_vh_folio_trylock_clear(folio);
 				nr_rotated += folio_nr_pages(folio);
-				list_add(&folio->lru, &l_active);
-				continue;
+				trace_android_vh_folio_trylock_clear_bypass(folio, &bypass);
+				if (!bypass) {
+					list_add(&folio->lru, &l_active);
+					continue;
+				}
 			}
 		}
 		trace_android_vh_folio_trylock_clear(folio);
@@ -3014,39 +2922,8 @@ static bool inactive_is_low(struct lruvec *lruvec, enum lru_list inactive_lru)
 	unsigned long inactive_ratio;
 	unsigned long gb;
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) &&  CONFIG_CONT_PTE_HUGEPAGE_LRU
-	/*
-	 * NOTE: Since lruvec_stat statistics are delayed,
-	 * we use lru_zone_size to calculate the size of
-	 * lru here!
-	 */
-	int zid;
-
-	inactive = active = 0;
-
-	if (!is_chp_lruvec(lruvec)) {
-		struct mem_cgroup_per_node *mz;
-
-		mz = container_of(lruvec, struct mem_cgroup_per_node, lruvec);
-
-		for (zid = 0; zid < MAX_NR_ZONES; zid++) {
-			inactive +=  READ_ONCE(mz->lru_zone_size[zid][NR_LRU_BASE + inactive_lru]);
-			active  += READ_ONCE(mz->lru_zone_size[zid][NR_LRU_BASE + active_lru]);
-		}
-	} else {
-		struct chp_lruvec *chp_lruvec;
-
-		chp_lruvec = container_of(lruvec, struct chp_lruvec, lruvec);
-
-		for (zid = 0; zid < MAX_NR_ZONES; zid++) {
-			inactive +=  READ_ONCE(chp_lruvec->lru_zone_size[zid][NR_LRU_BASE + inactive_lru]);
-			active  += READ_ONCE(chp_lruvec->lru_zone_size[zid][NR_LRU_BASE + active_lru]);
-		}
-	}
-#else
 	inactive = lruvec_page_state(lruvec, NR_LRU_BASE + inactive_lru);
 	active = lruvec_page_state(lruvec, NR_LRU_BASE + active_lru);
-#endif
 
 	gb = (inactive + active) >> (30 - PAGE_SHIFT);
 	if (gb)
@@ -3073,12 +2950,7 @@ static void prepare_scan_count(pg_data_t *pgdat, struct scan_control *sc)
 	if (lru_gen_enabled())
 		return;
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-	if (sc->gfp_mask & POOL_USER_ALLOC_MASK)
-		target_lruvec = mem_cgroup_chp_lruvec(sc->target_mem_cgroup, pgdat);
-	else
-#endif
-		target_lruvec = mem_cgroup_lruvec(sc->target_mem_cgroup, pgdat);
+	target_lruvec = mem_cgroup_lruvec(sc->target_mem_cgroup, pgdat);
 
 	/*
 	 * Flush the memory cgroup stats, so that we read accurate per-memcg
@@ -3181,31 +3053,6 @@ static void prepare_scan_count(pg_data_t *pgdat, struct scan_control *sc)
 	}
 }
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-/**
- * trace_android_vh_si_meminfo_adjust - We used it for as a common hook.
- * @param1 :unsigned long *totalram : the behavior for this hook, see enum chp_ext_vh_type
- * @param2 :unsigned long *freeram  : return value for the behavior.
- */
-inline bool oplus_mm_vh_current_is_fg(void)
-{
-	unsigned long is_ux = false;
-
-	trace_android_vh_si_meminfo_adjust((unsigned long *)OPLUS_MM_VH_CURRENT_IS_UX, &is_ux);
-
-	return (bool)is_ux;
-}
-
-inline bool oplus_mm_vh_free_zram_is_ok(void)
-{
-	unsigned long is_ok = true;
-
-	trace_android_vh_si_meminfo_adjust((unsigned long *)OPLUS_MM_VH_FREE_ZRAM_IS_OK, &is_ok);
-
-	return (bool)is_ok;
-}
-#endif
-
 /*
  * Determine how aggressively the anon and file LRU lists should be
  * scanned.
@@ -3226,17 +3073,13 @@ static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
 	unsigned long ap, fp;
 	enum lru_list lru;
 	bool balance_anon_file_reclaim = false;
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-#if !CONFIG_CONT_PTE_FILE_HUGEPAGE_DISABLE
-       bool chp_reclaim = !!(sc->gfp_mask & POOL_USER_ALLOC_MASK);
-#endif
-#endif
 
 	/* If we have no swap space, do not bother scanning anon folios. */
 	if (!sc->may_swap || !can_reclaim_anon_pages(memcg, pgdat->node_id, sc)) {
 		scan_balance = SCAN_FILE;
 		goto out;
 	}
+
 
 	trace_android_vh_tune_swappiness(&swappiness);
 	/*
@@ -3314,25 +3157,6 @@ static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
 	denominator = ap + fp;
 out:
 	trace_android_vh_tune_scan_type(&scan_balance);
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-#if !CONFIG_CONT_PTE_FILE_HUGEPAGE_DISABLE
-	/*
-	 * When the file hugepages is small,
-	 * the file hugepage is not reclaimed
-	 */
-	if (chp_reclaim) {
-		if (global_node_page_state(NR_FILE_THPS) * HPAGE_CONT_PTE_NR < POOL_FILE_HUGEPAGES_LIMIT) {
-			pr_debug_ratelimited("@%s:%d filehugepages:%ld limit:%ld cgroup_reclaim:%d @\n",
-					__func__, __LINE__,
-					global_node_page_state(NR_FILE_THPS) * HPAGE_CONT_PTE_NR,
-					POOL_FILE_HUGEPAGES_LIMIT,
-					cgroup_reclaim(sc));
-			scan_balance = SCAN_ANON;
-		}
-	}
-#endif
-#endif
-
 	for_each_evictable_lru(lru) {
 		int file = is_file_lru(lru);
 		unsigned long lruvec_size;
@@ -3458,7 +3282,7 @@ static bool can_age_anon_pages(struct pglist_data *pgdat,
 
 #ifdef CONFIG_LRU_GEN
 
-#if defined(CONFIG_LRU_GEN_ENABLED) && !defined(CONFIG_CONT_PTE_HUGEPAGE)
+#ifdef CONFIG_LRU_GEN_ENABLED
 DEFINE_STATIC_KEY_ARRAY_TRUE(lru_gen_caps, NR_LRU_GEN_CAPS);
 #define get_cap(cap)	static_branch_likely(&lru_gen_caps[cap])
 #else
@@ -4449,7 +4273,7 @@ restart:
 
 		walk->mm_stats[MM_NONLEAF_FOUND]++;
 
-		if (!walk_pte_range(&val, addr, next, args))
+		if (!walk_pte_range(pmd + i, addr, next, args))
 			continue;
 
 		walk->mm_stats[MM_NONLEAF_ADDED]++;
@@ -4485,7 +4309,7 @@ restart:
 		if (!pud_present(val) || WARN_ON_ONCE(pud_leaf(val)))
 			continue;
 
-		walk_pmd_range(&val, addr, next, args);
+		walk_pmd_range(pud + i, addr, next, args);
 
 		if (need_resched() || walk->batched >= MAX_LRU_BATCH) {
 			end = (addr | ~PUD_MASK) + 1;
@@ -4774,6 +4598,33 @@ done:
  *                          working set protection
  ******************************************************************************/
 
+static void set_initial_priority(struct pglist_data *pgdat, struct scan_control *sc)
+{
+	int priority;
+	unsigned long reclaimable;
+	struct lruvec *lruvec = mem_cgroup_lruvec(NULL, pgdat);
+
+	if (sc->priority != DEF_PRIORITY || sc->nr_to_reclaim < MIN_LRU_BATCH)
+		return;
+	/*
+	 * Determine the initial priority based on
+	 * (total >> priority) * reclaimed_to_scanned_ratio = nr_to_reclaim,
+	 * where reclaimed_to_scanned_ratio = inactive / total.
+	 */
+	reclaimable = node_page_state(pgdat, NR_INACTIVE_FILE);
+	if (get_swappiness(lruvec, sc))
+		reclaimable += node_page_state(pgdat, NR_INACTIVE_ANON);
+
+	/* round down reclaimable and round up sc->nr_to_reclaim */
+	priority = fls_long(reclaimable) - 1 - fls_long(sc->nr_to_reclaim - 1);
+
+	/*
+	 * The estimation is based on LRU pages only, so cap it to prevent
+	 * overshoots of shrinker objects by large margins.
+	 */
+	sc->priority = clamp(priority, DEF_PRIORITY / 2, DEF_PRIORITY);
+}
+
 static bool lruvec_is_sizable(struct lruvec *lruvec, struct scan_control *sc)
 {
 	int gen, type, zone;
@@ -4807,19 +4658,17 @@ static bool lruvec_is_reclaimable(struct lruvec *lruvec, struct scan_control *sc
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 	DEFINE_MIN_SEQ(lruvec);
 
-	/* see the comment on lru_gen_folio */
-	gen = lru_gen_from_seq(min_seq[LRU_GEN_FILE]);
-	birth = READ_ONCE(lruvec->lrugen.timestamps[gen]);
-
-	if (time_is_after_jiffies(birth + min_ttl))
+	if (mem_cgroup_below_min(NULL, memcg))
 		return false;
 
 	if (!lruvec_is_sizable(lruvec, sc))
 		return false;
 
-	mem_cgroup_calculate_protection(NULL, memcg);
+	/* see the comment on lru_gen_folio */
+	gen = lru_gen_from_seq(min_seq[LRU_GEN_FILE]);
+	birth = READ_ONCE(lruvec->lrugen.timestamps[gen]);
 
-	return !mem_cgroup_below_min(memcg);
+	return time_is_before_jiffies(birth + min_ttl);
 }
 
 /* to protect the working set of the last N jiffies */
@@ -4829,24 +4678,20 @@ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 {
 	struct mem_cgroup *memcg;
 	unsigned long min_ttl = READ_ONCE(lru_gen_min_ttl);
+	bool reclaimable = !min_ttl;
 
 	VM_WARN_ON_ONCE(!current_is_kswapd());
 
-	/* check the order to exclude compaction-induced reclaim */
-	if (!min_ttl || sc->order || sc->priority == DEF_PRIORITY)
-		return;
+	set_initial_priority(pgdat, sc);
 
 	memcg = mem_cgroup_iter(NULL, NULL, NULL);
 	do {
-		/* FIXME: chp doesn't care */
 		struct lruvec *lruvec = mem_cgroup_lruvec(memcg, pgdat);
 
-		if (lruvec_is_reclaimable(lruvec, sc, min_ttl)) {
-			mem_cgroup_iter_break(NULL, memcg);
-			return;
-		}
+		mem_cgroup_calculate_protection(NULL, memcg);
 
-		cond_resched();
+		if (!reclaimable)
+			reclaimable = lruvec_is_reclaimable(lruvec, sc, min_ttl);
 	} while ((memcg = mem_cgroup_iter(NULL, memcg, NULL)));
 
 	/*
@@ -4854,7 +4699,7 @@ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 	 * younger than min_ttl. However, another possibility is all memcgs are
 	 * either too small or below min.
 	 */
-	if (mutex_trylock(&oom_lock)) {
+	if (!reclaimable && mutex_trylock(&oom_lock)) {
 		struct oom_control oc = {
 			.gfp_mask = sc->gfp_mask,
 		};
@@ -4885,11 +4730,11 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 	int young = 0;
 	pte_t *pte = pvmw->pte;
 	unsigned long addr = pvmw->address;
+	struct vm_area_struct *vma = pvmw->vma;
 	struct folio *folio = pfn_folio(pvmw->pfn);
 	bool can_swap = !folio_is_file_lru(folio);
 	struct mem_cgroup *memcg = folio_memcg(folio);
 	struct pglist_data *pgdat = folio_pgdat(folio);
-	/* FIXME: chp doesn't care */
 	struct lruvec *lruvec = mem_cgroup_lruvec(memcg, pgdat);
 	DEFINE_MAX_SEQ(lruvec);
 	int old_gen, new_gen = lru_gen_from_seq(max_seq);
@@ -4900,11 +4745,15 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 	if (spin_is_contended(pvmw->ptl))
 		return;
 
+	/* exclude special VMAs containing anon pages from COW */
+	if (vma->vm_flags & VM_SPECIAL)
+		return;
+
 	/* avoid taking the LRU lock under the PTL when possible */
 	walk = current->reclaim_state ? current->reclaim_state->mm_walk : NULL;
 
-	start = max(addr & PMD_MASK, pvmw->vma->vm_start);
-	end = min(addr | ~PMD_MASK, pvmw->vma->vm_end - 1) + 1;
+	start = max(addr & PMD_MASK, vma->vm_start);
+	end = min(addr | ~PMD_MASK, vma->vm_end - 1) + 1;
 
 	if (end - start > MIN_LRU_BATCH * PAGE_SIZE) {
 		if (addr - start < MIN_LRU_BATCH * PAGE_SIZE / 2)
@@ -4928,7 +4777,7 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 	for (i = 0, addr = start; addr != end; i++, addr += PAGE_SIZE) {
 		unsigned long pfn;
 
-		pfn = get_pte_pfn(pte[i], pvmw->vma, addr);
+		pfn = get_pte_pfn(pte[i], vma, addr);
 		if (pfn == -1)
 			continue;
 
@@ -4939,7 +4788,7 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 		if (!folio)
 			continue;
 
-		if (!ptep_test_and_clear_young(pvmw->vma, addr, pte + i))
+		if (!ptep_test_and_clear_young(vma, addr, pte + i))
 			VM_WARN_ON_ONCE(true);
 
 		young++;
@@ -5019,6 +4868,9 @@ static void lru_gen_rotate_memcg(struct lruvec *lruvec, int op)
 	else
 		VM_WARN_ON_ONCE(true);
 
+	WRITE_ONCE(lruvec->lrugen.seg, seg);
+	WRITE_ONCE(lruvec->lrugen.gen, new);
+
 	hlist_nulls_del_rcu(&lruvec->lrugen.list);
 
 	if (op == MEMCG_LRU_HEAD || op == MEMCG_LRU_OLD)
@@ -5028,9 +4880,6 @@ static void lru_gen_rotate_memcg(struct lruvec *lruvec, int op)
 
 	pgdat->memcg_lru.nr_memcgs[old]--;
 	pgdat->memcg_lru.nr_memcgs[new]++;
-
-	lruvec->lrugen.gen = new;
-	WRITE_ONCE(lruvec->lrugen.seg, seg);
 
 	if (!pgdat->memcg_lru.nr_memcgs[old] && old == get_memcg_gen(pgdat->memcg_lru.seq))
 		WRITE_ONCE(pgdat->memcg_lru.seq, pgdat->memcg_lru.seq + 1);
@@ -5054,10 +4903,10 @@ void lru_gen_online_memcg(struct mem_cgroup *memcg)
 
 		gen = get_memcg_gen(pgdat->memcg_lru.seq);
 
+		lruvec->lrugen.gen = gen;
+
 		hlist_nulls_add_tail_rcu(&lruvec->lrugen.list, &pgdat->memcg_lru.fifo[gen][bin]);
 		pgdat->memcg_lru.nr_memcgs[gen]++;
-
-		lruvec->lrugen.gen = gen;
 
 		spin_unlock_irq(&pgdat->memcg_lru.lock);
 	}
@@ -5124,6 +4973,7 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
 		       int tier_idx)
 {
 	bool success;
+	bool dirty, writeback;
 	int gen = folio_lru_gen(folio);
 	int type = folio_is_file_lru(folio);
 	int zone = folio_zonenum(folio);
@@ -5134,15 +4984,9 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
 
 	VM_WARN_ON_ONCE_FOLIO(gen >= MAX_NR_GENS, folio);
 
-	/* unevictable */
-	if (!folio_evictable(folio)) {
-		success = lru_gen_del_folio(lruvec, folio, true);
-		VM_WARN_ON_ONCE_FOLIO(!success, folio);
-		folio_set_unevictable(folio);
-		lruvec_add_folio(lruvec, folio);
-		__count_vm_events(UNEVICTABLE_PGCULLED, delta);
-		return true;
-	}
+	/* unevictable: let it through and the generic path will cull it */
+	if (!folio_evictable(folio))
+		return false;
 
 	/* dirty lazyfree */
 	if (type == LRU_GEN_FILE && folio_test_anon(folio) && folio_test_dirty(folio)) {
@@ -5185,9 +5029,17 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
 		return true;
 	}
 
+	dirty = folio_test_dirty(folio);
+	writeback = folio_test_writeback(folio);
+	if (type == LRU_GEN_FILE && dirty) {
+		sc->nr.file_taken += delta;
+		if (!writeback)
+			sc->nr.unqueued_dirty += delta;
+	}
+
 	/* waiting for writeback */
-	if (folio_test_locked(folio) || folio_test_writeback(folio) ||
-	    (type == LRU_GEN_FILE && folio_test_dirty(folio))) {
+	if (folio_test_locked(folio) || writeback ||
+	    (type == LRU_GEN_FILE && dirty)) {
 		gen = folio_inc_gen(lruvec, folio, true);
 		list_move(&folio->lru, &lrugen->folios[gen][type][zone]);
 		return true;
@@ -5299,6 +5151,8 @@ static int scan_folios(struct lruvec *lruvec, struct scan_control *sc,
 	__count_memcg_events(memcg, PGREFILL, sorted);
 	__count_vm_events(PGSCAN_ANON + type, isolated);
 
+	if (type == LRU_GEN_FILE)
+		sc->nr.file_taken += isolated;
 	/*
 	 * There might not be eligible folios due to reclaim_idx. Check the
 	 * remaining to prevent livelock if it's not making progress.
@@ -5361,6 +5215,7 @@ static int isolate_folios(struct lruvec *lruvec, struct scan_control *sc, int sw
 	int type;
 	int scanned;
 	int tier = -1;
+	int type_to_scan = ANON_AND_FILE;
 	DEFINE_MIN_SEQ(lruvec);
 
 	/*
@@ -5379,7 +5234,8 @@ static int isolate_folios(struct lruvec *lruvec, struct scan_control *sc, int sw
 	else
 		type = get_type_to_scan(lruvec, swappiness, &tier);
 
-	for (i = !swappiness; i < ANON_AND_FILE; i++) {
+	trace_android_vh_isolate_folio_type(swappiness, &type, &tier, &type_to_scan);
+	for (i = !swappiness; i < type_to_scan; i++) {
 		if (tier < 0)
 			tier = get_tier_idx(lruvec, type);
 
@@ -5427,14 +5283,13 @@ static int evict_folios(struct lruvec *lruvec, struct scan_control *sc, int swap
 		return scanned;
 retry:
 	reclaimed = shrink_folio_list(&list, pgdat, sc, &stat, false);
+	sc->nr.unqueued_dirty += stat.nr_unqueued_dirty;
 	sc->nr_reclaimed += reclaimed;
 
 	list_for_each_entry_safe_reverse(folio, next, &list, lru) {
-		if (!folio_evictable(folio)) {
-			list_del(&folio->lru);
-			folio_putback_lru(folio);
+		/* move_folios_to_lru() culls unevictable folios via folio_putback_lru() */
+		if (!folio_evictable(folio))
 			continue;
-		}
 
 		if (folio_test_reclaim(folio) &&
 		    (folio_test_dirty(folio) || folio_test_writeback(folio))) {
@@ -5523,8 +5378,10 @@ static bool should_run_aging(struct lruvec *lruvec, unsigned long max_seq,
 		}
 	}
 
-	/* try to scrape all its memory if this memcg was deleted */
-	*nr_to_scan = mem_cgroup_online(memcg) ? (total >> sc->priority) : total;
+	*nr_to_scan = total >> sc->priority;
+	/* scrape out the remaining pages of a deleted memcg */
+	if (!*nr_to_scan && !mem_cgroup_online(memcg))
+		*nr_to_scan = min(total, SWAP_CLUSTER_MAX);
 
 	/*
 	 * The aging tries to be lazy to reduce the overhead, while the eviction
@@ -5560,8 +5417,8 @@ static long get_nr_to_scan(struct lruvec *lruvec, struct scan_control *sc, bool 
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 	DEFINE_MAX_SEQ(lruvec);
 
-	if (mem_cgroup_below_min(memcg))
-		return 0;
+	if (mem_cgroup_below_min(sc->target_mem_cgroup, memcg))
+		return -1;
 
 	if (!should_run_aging(lruvec, max_seq, sc, can_swap, &nr_to_scan))
 		return nr_to_scan;
@@ -5655,7 +5512,28 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		cond_resched();
 	}
 
-	/* whether try_to_inc_max_seq() was successful */
+	/*
+	 * If too many file cache in the coldest generation can't be evicted
+	 * due to being dirty, wake up the flusher.
+	 */
+	if (sc->nr.unqueued_dirty && sc->nr.unqueued_dirty == sc->nr.file_taken) {
+		struct pglist_data *pgdat = lruvec_pgdat(lruvec);
+
+		wakeup_flusher_threads(WB_REASON_VMSCAN);
+		/*
+		 * For cgroupv1 dirty throttling is achieved by waking up
+		 * the kernel flusher here and later waiting on folios
+		 * which are in writeback to finish (see shrink_folio_list()).
+		 *
+		 * Flusher may not be able to issue writeback quickly
+		 * enough for cgroupv1 writeback throttling to work
+		 * on a large system.
+		 */
+		if (!writeback_throttling_sane(sc))
+			reclaim_throttle(pgdat, VMSCAN_THROTTLE_WRITEBACK);
+	}
+
+	/* whether this lruvec should be rotated */
 	return nr_to_scan < 0;
 }
 
@@ -5668,16 +5546,15 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 
+	/* lru_gen_age_node() called mem_cgroup_calculate_protection() */
+	if (mem_cgroup_below_min(NULL, memcg))
+		return MEMCG_LRU_YOUNG;
+
 	/* see the comment on MEMCG_NR_GENS */
 	if (!lruvec_is_sizable(lruvec, sc))
 		return seg != MEMCG_LRU_TAIL ? MEMCG_LRU_TAIL : MEMCG_LRU_YOUNG;
 
-	mem_cgroup_calculate_protection(NULL, memcg);
-
-	if (mem_cgroup_below_min(memcg))
-		return MEMCG_LRU_YOUNG;
-
-	if (mem_cgroup_below_low(memcg)) {
+	if (mem_cgroup_below_low(NULL, memcg)) {
 		/* see the comment on MEMCG_NR_GENS */
 		if (seg != MEMCG_LRU_TAIL)
 			return MEMCG_LRU_TAIL;
@@ -5695,6 +5572,10 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
 
 	sc->nr_reclaimed += current->reclaim_state->reclaimed_slab;
 	current->reclaim_state->reclaimed_slab = 0;
+
+	/* one retry if offlined */
+	if (!mem_cgroup_online(memcg))
+		return seg != MEMCG_LRU_TAIL ? MEMCG_LRU_TAIL : MEMCG_LRU_YOUNG;
 
 	return success ? MEMCG_LRU_YOUNG : 0;
 }
@@ -5716,6 +5597,7 @@ static void shrink_many(struct pglist_data *pgdat, struct scan_control *sc)
 	bin = first_bin = get_random_u32_below(MEMCG_NR_BINS);
 restart:
 	op = 0;
+	lruvec = NULL;
 	memcg = NULL;
 	gen = get_memcg_gen(READ_ONCE(pgdat->memcg_lru.seq));
 
@@ -5757,10 +5639,12 @@ restart:
 	if (op)
 		lru_gen_rotate_memcg(lruvec, op);
 
-	mem_cgroup_put(memcg);
-
-	if (lruvec && should_abort_scan(lruvec, sc))
+	if (lruvec && should_abort_scan(lruvec, sc)) {
+		mem_cgroup_put(memcg);
 		return;
+	}
+
+	mem_cgroup_put(memcg);
 
 	/* restart if raced with lru_gen_rotate_memcg() */
 	if (gen != get_nulls_value(pos))
@@ -5793,6 +5677,11 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 	blk_finish_plug(&plug);
 }
 
+static unsigned long shrink_root_memcg_slab(gfp_t gfp_mask, int nid, int priority)
+{
+	return shrink_slab(gfp_mask, nid, root_mem_cgroup, priority);
+}
+
 #else /* !CONFIG_MEMCG */
 
 static void shrink_many(struct pglist_data *pgdat, struct scan_control *sc)
@@ -5805,37 +5694,13 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 	BUILD_BUG();
 }
 
-#endif
-
-static void set_initial_priority(struct pglist_data *pgdat, struct scan_control *sc)
+static unsigned long shrink_root_memcg_slab(gfp_t gfp_mask, int nid, int priority)
 {
-	int priority;
-	unsigned long reclaimable;
-	/* FIXME: chp doesn't care */
-	struct lruvec *lruvec = mem_cgroup_lruvec(NULL, pgdat);
-
-	if (sc->priority != DEF_PRIORITY || sc->nr_to_reclaim < MIN_LRU_BATCH)
-		return;
-	/*
-	 * Determine the initial priority based on ((total / MEMCG_NR_GENS) >>
-	 * priority) * reclaimed_to_scanned_ratio = nr_to_reclaim, where the
-	 * estimated reclaimed_to_scanned_ratio = inactive / total.
-	 */
-	reclaimable = node_page_state(pgdat, NR_INACTIVE_FILE);
-	if (get_swappiness(lruvec, sc))
-		reclaimable += node_page_state(pgdat, NR_INACTIVE_ANON);
-
-	reclaimable /= MEMCG_NR_GENS;
-
-	/* round down reclaimable and round up sc->nr_to_reclaim */
-	priority = fls_long(reclaimable) - 1 - fls_long(sc->nr_to_reclaim - 1);
-
-	/*
-	 * The estimation is based on LRU pages only, so cap it to prevent
-	 * overshoots of shrinker objects by large margins.
-	 */
-	sc->priority = clamp(priority, DEF_PRIORITY / 2, DEF_PRIORITY);
+	BUILD_BUG();
+	return 0;
 }
+
+#endif
 
 static void lru_gen_shrink_node(struct pglist_data *pgdat, struct scan_control *sc)
 {
@@ -5863,11 +5728,13 @@ static void lru_gen_shrink_node(struct pglist_data *pgdat, struct scan_control *
 	if (current_is_kswapd())
 		sc->nr_reclaimed = 0;
 
-	if (mem_cgroup_disabled())
+	if (mem_cgroup_disabled()) {
 		shrink_one(&pgdat->__lruvec, sc);
-	else
-		shrink_many(pgdat, sc);
-
+	} else {
+		shrink_root_memcg_slab(sc->gfp_mask, pgdat->node_id, sc->priority);
+		if (sc->nr_reclaimed < sc->nr_to_reclaim)
+			shrink_many(pgdat, sc);
+	}
 	if (current_is_kswapd())
 		sc->nr_reclaimed += reclaimed;
 
@@ -6070,9 +5937,6 @@ static ssize_t store_enabled(struct kobject *kobj, struct kobj_attribute *attr,
 	int i;
 	unsigned int caps;
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	return -EINVAL;
-#endif
 	if (tolower(*buf) == 'n')
 		caps = 0;
 	else if (tolower(*buf) == 'y')
@@ -6563,10 +6427,6 @@ static void lru_gen_shrink_node(struct pglist_data *pgdat, struct scan_control *
 
 #endif /* CONFIG_LRU_GEN */
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-extern bool thp_swap_is_free(void);
-#endif
-
 static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 {
 	unsigned long nr[NR_LRU_LISTS];
@@ -6582,16 +6442,6 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		lru_gen_shrink_lruvec(lruvec, sc);
 		return;
 	}
-
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-	if (sc->gfp_mask & POOL_USER_ALLOC_MASK) {
-		if (!thp_swap_is_free()) {
-			pr_err_ratelimited("@FIXME: THP SWAP is full !!!  -> comm:%s pid:%d tgid:%d %s:%d @\n",
-					current->comm, current->pid, current->tgid, __func__, __LINE__);
-			return;
-		}
-	}
-#endif
 
 	get_scan_count(lruvec, sc, nr);
 
@@ -6609,16 +6459,15 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	 * abort proportional reclaim if either the file or anon lru has already
 	 * dropped to zero at the first pass.
 	 */
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-	proportional_reclaim = (!cgroup_reclaim(sc) && !current_is_kswapd() &&
-				sc->priority == DEF_PRIORITY &&
-				!(sc->gfp_mask & POOL_USER_ALLOC_MASK));
-#else
 	proportional_reclaim = (!cgroup_reclaim(sc) && !current_is_kswapd() &&
 				sc->priority == DEF_PRIORITY);
-#endif
 
 	blk_start_plug(&plug);
+
+	trace_android_vh_reclaim_before_kswapd(&nr_reclaimed);
+	if (nr_reclaimed >= nr_to_reclaim)
+		goto out;
+
 	while (nr[LRU_INACTIVE_ANON] || nr[LRU_ACTIVE_FILE] ||
 					nr[LRU_INACTIVE_FILE]) {
 		unsigned long nr_anon, nr_file, percentage;
@@ -6626,12 +6475,7 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 
 		for_each_evictable_lru(lru) {
 			if (nr[lru]) {
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-				if (sc->gfp_mask & POOL_USER_ALLOC_MASK)
-					nr_to_scan = min(nr[lru], CHP_SWAP_CLUSTER_MAX);
-				else
-#endif
-					nr_to_scan = min(nr[lru], SWAP_CLUSTER_MAX);
+				nr_to_scan = min(nr[lru], SWAP_CLUSTER_MAX);
 				nr[lru] -= nr_to_scan;
 
 				nr_reclaimed += shrink_list(lru, nr_to_scan,
@@ -6639,7 +6483,7 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 			}
 		}
 
-		cond_resched();
+		cond_resched_tasks_rcu_qs();
 
 		if (nr_reclaimed < nr_to_reclaim || proportional_reclaim)
 			continue;
@@ -6693,6 +6537,8 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		nr[lru] = targets[lru] * (100 - percentage) / 100;
 		nr[lru] -= min(nr[lru], nr_scanned);
 	}
+
+out:
 	blk_finish_plug(&plug);
 	sc->nr_reclaimed += nr_reclaimed;
 
@@ -6733,15 +6579,6 @@ static inline bool should_continue_reclaim(struct pglist_data *pgdat,
 	int z;
 	bool continue_reclaim = true;
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-	/*
-	 * cont-pte cma pool reclamation, we don't depend on compaction as we are
-	 * not buddy pages. In the other words, in_reclaim_compaction() is false
-	 * just simply like 0-order pages
-	 */
-	if (sc->gfp_mask & POOL_USER_ALLOC_MASK)
-		return false;
-#endif
 	/* If not in reclaim/compaction mode, stop */
 	if (!in_reclaim_compaction(sc))
 		return false;
@@ -6801,17 +6638,10 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
 
 	memcg = mem_cgroup_iter(target_memcg, NULL, NULL);
 	do {
-		struct lruvec *lruvec;
+		struct lruvec *lruvec = mem_cgroup_lruvec(memcg, pgdat);
 		unsigned long reclaimed;
 		unsigned long scanned;
 		bool skip = false;
-
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-		if (sc->gfp_mask & POOL_USER_ALLOC_MASK)
-			lruvec = mem_cgroup_chp_lruvec(memcg, pgdat);
-		else
-#endif
-			lruvec = mem_cgroup_lruvec(memcg, pgdat);
 
 		/*
 		 * This loop can become CPU-bound when target memcgs
@@ -6827,13 +6657,13 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
 
 		mem_cgroup_calculate_protection(target_memcg, memcg);
 
-		if (mem_cgroup_below_min(memcg)) {
+		if (mem_cgroup_below_min(target_memcg, memcg)) {
 			/*
 			 * Hard protection.
 			 * If there is no reclaimable memory, OOM.
 			 */
 			continue;
-		} else if (mem_cgroup_below_low(memcg)) {
+		} else if (mem_cgroup_below_low(target_memcg, memcg)) {
 			/*
 			 * Soft protection.
 			 * Respect the protection only as long as
@@ -6852,15 +6682,8 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
 
 		shrink_lruvec(lruvec, sc);
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-		/* Don't reclaim slab for cont-pte huegpage */
-		if (!(sc->gfp_mask & POOL_USER_ALLOC_MASK))
-			shrink_slab(sc->gfp_mask, pgdat->node_id, memcg,
-					sc->priority);
-#else
 		shrink_slab(sc->gfp_mask, pgdat->node_id, memcg,
-				sc->priority);
-#endif
+			    sc->priority);
 
 		/* Record the group's reclaim efficiency */
 		if (!sc->proactive)
@@ -6880,16 +6703,12 @@ static void shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 
 	trace_android_vh_shrink_node(pgdat, sc->target_mem_cgroup);
 	if (lru_gen_enabled() && global_reclaim(sc)) {
+		memset(&sc->nr, 0, sizeof(sc->nr));
 		lru_gen_shrink_node(pgdat, sc);
 		return;
 	}
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-	if (sc->gfp_mask & POOL_USER_ALLOC_MASK)
-		target_lruvec = mem_cgroup_chp_lruvec(sc->target_mem_cgroup, pgdat);
-	else
-#endif
-		target_lruvec = mem_cgroup_lruvec(sc->target_mem_cgroup, pgdat);
+	target_lruvec = mem_cgroup_lruvec(sc->target_mem_cgroup, pgdat);
 
 again:
 	memset(&sc->nr, 0, sizeof(sc->nr));
@@ -7184,20 +7003,6 @@ static void modify_scan_control(struct scan_control *sc)
 		sc->may_writepage = false;
 }
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-static void snapshot_chp_refaults(struct mem_cgroup *target_memcg, pg_data_t *pgdat)
-{
-	struct lruvec *target_lruvec;
-	unsigned long refaults;
-
-	target_lruvec = mem_cgroup_chp_lruvec(target_memcg, pgdat);
-	refaults = lruvec_page_state(target_lruvec, WORKINGSET_ACTIVATE_ANON);
-	target_lruvec->refaults[0] = refaults;
-	refaults = lruvec_page_state(target_lruvec, WORKINGSET_ACTIVATE_FILE);
-	target_lruvec->refaults[1] = refaults;
-}
-#endif
-
 /*
  * This is the main entry point to direct page reclaim.
  *
@@ -7236,31 +7041,11 @@ retry:
 		sc->nr_scanned = 0;
 		shrink_zones(zonelist, sc);
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-		if (sc->gfp_mask & POOL_USER_ALLOC_MASK &&
-		    !current_is_hybridswapd()) {
-			struct huge_page_pool *pool = cont_pte_pool();
-			/*
-			 * When thp's swap has a free slot,
-			 * we end the reclaim loop.
-			 * FIXME: support file thp limit?
-			 */
-			if (!thp_swap_is_free() ||
-			    huge_page_pool_count(pool, HPAGE_POOL_CMA) >
-			    pool->wmark[POOL_WMARK_MIN])
-				break;
-		}
-#endif
 		if (sc->nr_reclaimed >= sc->nr_to_reclaim)
 			break;
 
 		if (sc->compaction_ready)
 			break;
-
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-		if (current_is_hybridswapd() && sc->priority < 2)
-			break;
-#endif
 
 		/*
 		 * If we're getting trouble reclaiming, start doing
@@ -7277,23 +7062,12 @@ retry:
 			continue;
 		last_pgdat = zone->zone_pgdat;
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-		if (sc->gfp_mask & POOL_USER_ALLOC_MASK)
-			snapshot_chp_refaults(sc->target_mem_cgroup, zone->zone_pgdat);
-		else
-#endif
-			snapshot_refaults(sc->target_mem_cgroup, zone->zone_pgdat);
+		snapshot_refaults(sc->target_mem_cgroup, zone->zone_pgdat);
 
 		if (cgroup_reclaim(sc)) {
 			struct lruvec *lruvec;
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-			if (sc->gfp_mask & POOL_USER_ALLOC_MASK)
-				lruvec = mem_cgroup_chp_lruvec(sc->target_mem_cgroup,
-						zone->zone_pgdat);
-			else
-#endif
-				lruvec = mem_cgroup_lruvec(sc->target_mem_cgroup,
+			lruvec = mem_cgroup_lruvec(sc->target_mem_cgroup,
 						   zone->zone_pgdat);
 			clear_bit(LRUVEC_CONGESTED, &lruvec->flags);
 		}
@@ -7485,6 +7259,7 @@ unsigned long try_to_free_pages(struct zonelist *zonelist, int order,
 		.may_unmap = 1,
 		.may_swap = 1,
 	};
+	int prio = 0;
 
 	/*
 	 * scan_control uses s8 fields for order, priority, and reclaim_idx.
@@ -7504,144 +7279,17 @@ unsigned long try_to_free_pages(struct zonelist *zonelist, int order,
 
 	set_task_reclaim_state(current, &sc.reclaim_state);
 	trace_mm_vmscan_direct_reclaim_begin(order, sc.gfp_mask);
+	trace_android_vh_direct_reclaim_begin(&prio);
 
 	nr_reclaimed = do_try_to_free_pages(zonelist, &sc);
 
+	trace_android_vh_direct_reclaim_end(prio);
 	trace_mm_vmscan_direct_reclaim_end(nr_reclaimed);
 	set_task_reclaim_state(current, NULL);
 
 	return nr_reclaimed;
 }
-
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-static bool allow_pool_direct_reclaim(pg_data_t *pgdat)
-{
-	struct huge_page_pool *pool = cont_pte_pool();
-	bool wmark_ok;
-
-	if (pgdat->kswapd_failures >= MAX_RECLAIM_RETRIES) {
-		pr_err_ratelimited("@%s:%d comm:%s pid:%d kswapd_failures >= MAX_RECLAIM_RETRIES @\n",
-				   current->comm, current->pid, __func__, __LINE__);
-		return true;
-	}
-
-	wmark_ok = huge_page_pool_count(pool, HPAGE_POOL_CMA) > pool->wmark[POOL_WMARK_MIN] / 4;
-
-	/* kswapd must be awake if processes are being throttled */
-	if (!wmark_ok && waitqueue_active(&pgdat->kswapd_wait)) {
-		if (READ_ONCE(pgdat->kswapd_highest_zoneidx) > ZONE_NORMAL)
-			WRITE_ONCE(pgdat->kswapd_highest_zoneidx, ZONE_NORMAL);
-		pr_err_ratelimited("@%s:%d comm:%s pid:%d wakeup pgdat->kswapd_wait@\n",
-				   current->comm, current->pid, __func__, __LINE__);
-		wake_up_interruptible(&pgdat->kswapd_wait);
-	}
-
-	return wmark_ok;
-}
-
-static bool throttle_pool_direct_reclaim(gfp_t gfp_mask, struct zonelist *zonelist,
-		nodemask_t *nodemask)
-{
-	pg_data_t *pgdat = NULL;
-	struct zoneref *z;
-	struct zone *zone;
-
-	if (current->flags & PF_KTHREAD) {
-		pr_err_ratelimited("@%s:%d comm:%s pid:%d @\n",
-				    current->comm, current->pid, __func__, __LINE__);
-		goto out;
-	}
-
-	if (fatal_signal_pending(current)) {
-		pr_err_ratelimited("@%s:%d comm:%s pid:%d @\n",
-				   current->comm, current->pid, __func__, __LINE__);
-		goto out;
-	}
-
-	for_each_zone_zonelist_nodemask(zone, z, zonelist,
-			gfp_zone(gfp_mask), nodemask) {
-		if (zone_idx(zone) > ZONE_NORMAL)
-			continue;
-
-		/* Throttle based on the first usable node */
-		pgdat = zone->zone_pgdat;
-		if (allow_pool_direct_reclaim(pgdat))
-			goto out;
-		break;
-	}
-
-	if (!(gfp_mask & __GFP_FS)) {
-		wait_event_interruptible_timeout(pool_direct_reclaim_wait[pgdat->node_id],
-				allow_pool_direct_reclaim(pgdat), HZ);
-
-		goto check_pending;
-	}
-
-	/* Throttle until kswapd wakes the process */
-	wait_event_killable(pool_direct_reclaim_wait[pgdat->node_id],
-			allow_pool_direct_reclaim(pgdat));
-check_pending:
-	if (fatal_signal_pending(current))
-		return true;
-
-out:
-	return false;
-}
-
-
-/* It's similar to try_to_free_pages */
-unsigned long try_to_free_cont_pte_hugepages(struct zonelist *zonelist,
-				gfp_t gfp_mask, nodemask_t *nodemask,
-				unsigned long nr_reclaim)
-{
-	unsigned long nr_reclaimed;
-	unsigned int noreclaim_flag;
-	struct scan_control sc = {
-		.nr_to_reclaim = nr_reclaim,
-		.gfp_mask = current_gfp_context(gfp_mask) | POOL_USER_ALLOC,
-		.reclaim_idx = gfp_zone(gfp_mask),
-		.order = HPAGE_CONT_PTE_ORDER,
-		.nodemask = nodemask,
-		.priority = POOL_DIRECT_RECLAIM_PRIORITY,
-		.may_writepage = !laptop_mode,
-		.may_unmap = 1,
-		.may_swap = 1,
-	};
-
-	/*
-	 * scan_control uses s8 fields for order, priority, and reclaim_idx.
-	 * Confirm they are large enough for max values.
-	 */
-	BUILD_BUG_ON(MAX_ORDER > S8_MAX);
-	BUILD_BUG_ON(DEF_PRIORITY > S8_MAX);
-	BUILD_BUG_ON(MAX_NR_ZONES > S8_MAX);
-
-	cond_resched();
-
-	fs_reclaim_acquire(gfp_mask);
-	noreclaim_flag = memalloc_noreclaim_save();
-
-	/* FIXME: Whether throttle direct reclaim is needed? */
-	if (throttle_pool_direct_reclaim(sc.gfp_mask, zonelist, nodemask))
-		return 1;
-
-	/* FIXME: no thp swap? Whether to consider file thp? */
-	if (!thp_swap_is_free())
-		return 0;
-
-	atomic64_add(1, &perf_stat.direct_reclaim_stat[POOL_DIRECT_RECLAIM_ENTER]);
-	set_task_reclaim_state(current, &sc.reclaim_state);
-	nr_reclaimed = do_try_to_free_pages(zonelist, &sc);
-	set_task_reclaim_state(current, NULL);
-
-	memalloc_noreclaim_restore(noreclaim_flag);
-	fs_reclaim_release(gfp_mask);
-
-	cond_resched();
-
-	return nr_reclaimed;
-}
-#endif /* defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM */
+EXPORT_SYMBOL_GPL(try_to_free_pages);
 
 #ifdef CONFIG_MEMCG
 
@@ -7651,7 +7299,6 @@ unsigned long mem_cgroup_shrink_node(struct mem_cgroup *memcg,
 						pg_data_t *pgdat,
 						unsigned long *nr_scanned)
 {
-	/* FIXME: chp lruvec */
 	struct lruvec *lruvec = mem_cgroup_lruvec(memcg, pgdat);
 	struct scan_control sc = {
 		.nr_to_reclaim = SWAP_CLUSTER_MAX,
@@ -7712,13 +7359,6 @@ unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
 	 */
 	struct zonelist *zonelist = node_zonelist(numa_node_id(), sc.gfp_mask);
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-	if (gfp_mask & POOL_USER_ALLOC_MASK) {
-		sc.gfp_mask |= POOL_USER_ALLOC_MASK;
-		sc.order = HPAGE_CONT_PTE_ORDER;
-	}
-#endif
-
 	set_task_reclaim_state(current, &sc.reclaim_state);
 	trace_mm_vmscan_memcg_reclaim_begin(0, sc.gfp_mask);
 	noreclaim_flag = memalloc_noreclaim_save();
@@ -7738,9 +7378,6 @@ static void kswapd_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 {
 	struct mem_cgroup *memcg;
 	struct lruvec *lruvec;
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-	bool chp_reclaim = !!(sc->gfp_mask & POOL_USER_ALLOC_MASK);
-#endif
 
 	if (lru_gen_enabled()) {
 		lru_gen_age_node(pgdat, sc);
@@ -7750,30 +7387,14 @@ static void kswapd_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 	if (!can_age_anon_pages(pgdat, sc))
 		return;
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-	if (chp_reclaim)
-		lruvec = mem_cgroup_chp_lruvec(NULL, pgdat);
-	else
-#endif
-		lruvec = mem_cgroup_lruvec(NULL, pgdat);
+	lruvec = mem_cgroup_lruvec(NULL, pgdat);
 	if (!inactive_is_low(lruvec, LRU_INACTIVE_ANON))
 		return;
 
 	memcg = mem_cgroup_iter(NULL, NULL, NULL);
 	do {
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-		if (chp_reclaim)
-			lruvec = mem_cgroup_chp_lruvec(memcg, pgdat);
-		else
-#endif
-			lruvec = mem_cgroup_lruvec(memcg, pgdat);
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-		if (chp_reclaim)
-			shrink_active_list(CHP_SWAP_CLUSTER_MAX, lruvec,
-					sc, LRU_ACTIVE_ANON);
-		else
-#endif
-			shrink_active_list(SWAP_CLUSTER_MAX, lruvec,
+		lruvec = mem_cgroup_lruvec(memcg, pgdat);
+		shrink_active_list(SWAP_CLUSTER_MAX, lruvec,
 				   sc, LRU_ACTIVE_ANON);
 		memcg = mem_cgroup_iter(NULL, memcg, NULL);
 	} while (memcg);
@@ -7812,18 +7433,6 @@ static bool pgdat_balanced(pg_data_t *pgdat, int order, int highest_zoneidx)
 	int i;
 	unsigned long mark = -1;
 	struct zone *zone;
-
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-	if (order == HPAGE_CONT_PTE_ORDER &&
-	    test_bit(PGDAT_POOL_USER_ALLOC, &pgdat->flags)) {
-		struct huge_page_pool *pool = cont_pte_pool();
-
-		if (huge_page_pool_count(pool, HPAGE_POOL_CMA) < pool->wmark[POOL_WMARK_HIGH] && thp_swap_is_free())
-			return false;
-		else
-			return true;
-	}
-#endif
 
 	/*
 	 * Check watermarks bottom-up as lower zones are more likely to
@@ -7864,17 +7473,6 @@ static void clear_pgdat_congested(pg_data_t *pgdat)
 	clear_bit(PGDAT_WRITEBACK, &pgdat->flags);
 }
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-static void clear_chp_pgdat_congested(pg_data_t *pgdat)
-{
-	struct lruvec *lruvec = mem_cgroup_chp_lruvec(NULL, pgdat);
-
-	clear_bit(LRUVEC_CONGESTED, &lruvec->flags);
-	clear_bit(PGDAT_DIRTY, &pgdat->flags);
-	clear_bit(PGDAT_WRITEBACK, &pgdat->flags);
-}
-#endif
-
 /*
  * Prepare kswapd for sleeping. This verifies that there are no processes
  * waiting in throttle_direct_reclaim() and that watermarks have been met.
@@ -7897,18 +7495,6 @@ static bool prepare_kswapd_sleep(pg_data_t *pgdat, int order,
 	 * throttled again. The difference from wake ups in balance_pgdat() is
 	 * that here we are under prepare_to_wait().
 	 */
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-	if (order == HPAGE_CONT_PTE_ORDER &&
-			test_bit(PGDAT_POOL_USER_ALLOC, &pgdat->flags)) {
-		if (waitqueue_active(&pool_direct_reclaim_wait[pgdat->node_id])) {
-			struct huge_page_pool *pool = cont_pte_pool();
-
-			pr_debug_ratelimited("@%s:%d -> wake_up pool_direct_reclaim_wait count:%d wmark_min=%lu @\n",
-					__func__, __LINE__, huge_page_pool_count(pool, HPAGE_POOL_CMA), pool->wmark[POOL_WMARK_MIN]);
-			wake_up_all(&pool_direct_reclaim_wait[pgdat->node_id]);
-		}
-	} else
-#endif
 	if (waitqueue_active(&pgdat->pfmemalloc_wait))
 		wake_up_all(&pgdat->pfmemalloc_wait);
 
@@ -7917,13 +7503,7 @@ static bool prepare_kswapd_sleep(pg_data_t *pgdat, int order,
 		return true;
 
 	if (pgdat_balanced(pgdat, order, highest_zoneidx)) {
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-		if (order == HPAGE_CONT_PTE_ORDER &&
-		    test_bit(PGDAT_POOL_USER_ALLOC, &pgdat->flags))
-			clear_chp_pgdat_congested(pgdat);
-		else
-#endif
-			clear_pgdat_congested(pgdat);
+		clear_pgdat_congested(pgdat);
 		return true;
 	}
 
@@ -7947,22 +7527,13 @@ static bool kswapd_shrink_node(pg_data_t *pgdat,
 
 	/* Reclaim a number of pages proportional to the number of zones */
 	sc->nr_to_reclaim = 0;
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-	/* FIXME: need kswapd reclaim to wmark_high of pool?*/
-	if (sc->gfp_mask & POOL_USER_ALLOC_MASK) {
-		struct huge_page_pool *pool = cont_pte_pool();
+	for (z = 0; z <= sc->reclaim_idx; z++) {
+		zone = pgdat->node_zones + z;
+		if (!managed_zone(zone))
+			continue;
 
-		/* FIXME: We only recclaim half of the wmark_high! */
-		sc->nr_to_reclaim = (pool->wmark[POOL_WMARK_HIGH] * HPAGE_CONT_PTE_NR) / 2;
-	} else
-#endif
-		for (z = 0; z <= sc->reclaim_idx; z++) {
-			zone = pgdat->node_zones + z;
-			if (!managed_zone(zone))
-				continue;
-
-			sc->nr_to_reclaim += max(high_wmark_pages(zone), SWAP_CLUSTER_MAX);
-		}
+		sc->nr_to_reclaim += max(high_wmark_pages(zone), SWAP_CLUSTER_MAX);
+	}
 
 	/*
 	 * Historically care was taken to put equal pressure on all zones but
@@ -7977,9 +7548,6 @@ static bool kswapd_shrink_node(pg_data_t *pgdat,
 	 * excessive reclaim. Assume that a process requested a high-order
 	 * can direct reclaim/compact.
 	 */
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-	if (!(sc->gfp_mask & POOL_USER_ALLOC_MASK))
-#endif
 	if (sc->order && sc->nr_reclaimed >= compact_gap(sc->order))
 		sc->order = 0;
 
@@ -8019,15 +7587,6 @@ clear_reclaim_active(pg_data_t *pgdat, int highest_zoneidx)
 	update_reclaim_active(pgdat, highest_zoneidx, false);
 }
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-/* perf: a chp stub for splitting backtraces of  basepage and hugepages */
-static noinline bool kswapd_chp_shrink_node(pg_data_t *pgdat,
-			       struct scan_control *sc)
-{
-	return kswapd_shrink_node(pgdat, sc);
-}
-#endif
-
 /*
  * For kswapd, balance_pgdat() will reclaim pages across a node from zones
  * that are eligible for use by the caller until at least one zone is
@@ -8056,36 +7615,12 @@ static int balance_pgdat(pg_data_t *pgdat, int order, int highest_zoneidx)
 		.order = order,
 		.may_unmap = 1,
 	};
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-	s64 time;
-	s64 reclaim_seq;
-#endif
 
 	set_task_reclaim_state(current, &sc.reclaim_state);
 	psi_memstall_enter(&pflags);
 	__fs_reclaim_acquire(_THIS_IP_);
 
 	count_vm_event(PAGEOUTRUN);
-
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-	if (order == HPAGE_CONT_PTE_ORDER &&
-	    test_bit(PGDAT_POOL_USER_ALLOC, &pgdat->flags)) {
-		sc.gfp_mask |= POOL_USER_ALLOC;
-
-		/* FIXME: no thp swap? Whether to consider file thp? */
-		if (!thp_swap_is_free()) {
-			__fs_reclaim_release(_THIS_IP_);
-			psi_memstall_leave(&pflags);
-			set_task_reclaim_state(current, NULL);
-
-			return sc.order;
-		}
-
-		time = ktime_to_ms(ktime_get());
-		atomic64_add(1, &perf_stat.reclaim_seq[POOL_KSWAPD_RECLAIM]);
-		reclaim_seq = atomic64_read(&perf_stat.reclaim_seq[POOL_KSWAPD_RECLAIM]);
-	}
-#endif
 
 	/*
 	 * Account for the reclaim boost. Note that the zone boost is left in
@@ -8148,18 +7683,6 @@ restart:
 			goto restart;
 		}
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-		if (sc.gfp_mask & POOL_USER_ALLOC_MASK) {
-			/*
-			 * When thp's swap has no free slot,
-			 * we end the reclaim loop.
-			 * FIXME: support file thp limit?
-			 */
-			if (balanced || !thp_swap_is_free())
-				goto out;
-		}
-#endif
-
 		/*
 		 * If boosting is not active then only reclaim if there are no
 		 * eligible zones. Note that sc.reclaim_idx is not used as
@@ -8207,23 +7730,9 @@ restart:
 		 * enough pages are already being scanned that that high
 		 * watermark would be met at 100% efficiency.
 		 */
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-		if (sc.gfp_mask & POOL_USER_ALLOC_MASK) {
-			if (kswapd_chp_shrink_node(pgdat, &sc))
-				raise_priority = false;
-		} else
-#endif
-			if (kswapd_shrink_node(pgdat, &sc))
-				raise_priority = false;
+		if (kswapd_shrink_node(pgdat, &sc))
+			raise_priority = false;
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-		if (sc.gfp_mask & POOL_USER_ALLOC_MASK) {
-			if (waitqueue_active(&pool_direct_reclaim_wait[pgdat->node_id]) &&
-				allow_pool_direct_reclaim(pgdat)) {
-				wake_up_all(&pool_direct_reclaim_wait[pgdat->node_id]);
-			}
-		} else
-#endif
 		/*
 		 * If the low watermark is met there is no need for processes
 		 * to be throttled on pfmemalloc_wait as they should not be
@@ -8264,12 +7773,6 @@ restart:
 
 out:
 	clear_reclaim_active(pgdat, highest_zoneidx);
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-	if (sc.gfp_mask & POOL_USER_ALLOC_MASK) {
-		atomic64_set(&perf_stat.reclaim_count[POOL_KSWAPD_RECLAIM][reclaim_seq % POOL_RECLAIM_SEQ_ITEM], sc.nr_reclaimed);
-		perf_stat.reclaim_time[POOL_KSWAPD_RECLAIM][reclaim_seq % POOL_RECLAIM_SEQ_ITEM] = ktime_to_ms(ktime_get()) - time;
-	}
-#endif
 
 	/* If reclaim was boosted, account for the reclaim done in this pass */
 	if (boosted) {
@@ -8293,12 +7796,7 @@ out:
 		wakeup_kcompactd(pgdat, pageblock_order, highest_zoneidx);
 	}
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-	if (sc.gfp_mask & POOL_USER_ALLOC_MASK)
-		snapshot_chp_refaults(NULL, pgdat);
-	else
-#endif
-		snapshot_refaults(NULL, pgdat);
+	snapshot_refaults(NULL, pgdat);
 	__fs_reclaim_release(_THIS_IP_);
 	psi_memstall_leave(&pflags);
 	set_task_reclaim_state(current, NULL);
@@ -8354,15 +7852,6 @@ static void kswapd_try_to_sleep(pg_data_t *pgdat, int alloc_order, int reclaim_o
 		 */
 		reset_isolation_suitable(pgdat);
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-		/*
-		 * We have freed the memory, now we should clear PGDAT_POOL_USER_ALLOC.
-		 */
-		if (alloc_order == HPAGE_CONT_PTE_ORDER &&
-		    test_bit(PGDAT_POOL_USER_ALLOC, &pgdat->flags))
-			clear_bit(PGDAT_POOL_USER_ALLOC, &pgdat->flags);
-		else
-#endif
 		/*
 		 * We have freed the memory, now we should compact it to make
 		 * allocation of the requested order possible.
@@ -8550,14 +8039,6 @@ void wakeup_kswapd(struct zone *zone, gfp_t gfp_flags, int order,
 	if (!waitqueue_active(&pgdat->kswapd_wait))
 		return;
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-	/* It starts with real sleep and ends with sleep */
-	if (gfp_flags & POOL_USER_ALLOC_MASK) {
-		set_bit(PGDAT_POOL_USER_ALLOC, &pgdat->flags);
-		gfp_flags &= ~POOL_USER_ALLOC_MASK;
-	}
-#endif
-
 	/* Hopeless node, leave it to direct reclaim if possible */
 	if (pgdat->kswapd_failures >= MAX_RECLAIM_RETRIES ||
 	    (pgdat_balanced(pgdat, order, highest_zoneidx) &&
@@ -8571,21 +8052,12 @@ void wakeup_kswapd(struct zone *zone, gfp_t gfp_flags, int order,
 		 */
 		if (!(gfp_flags & __GFP_DIRECT_RECLAIM))
 			wakeup_kcompactd(pgdat, order, highest_zoneidx);
-
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-		test_and_clear_bit(PGDAT_POOL_USER_ALLOC, &pgdat->flags);
-#endif
-
 		return;
 	}
 
 	trace_mm_vmscan_wakeup_kswapd(pgdat->node_id, highest_zoneidx, order,
 				      gfp_flags);
 	wake_up_interruptible(&pgdat->kswapd_wait);
-
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-	atomic64_add(1, &perf_stat.kswapd_wakeup_count);
-#endif
 }
 
 #ifdef CONFIG_HIBERNATION
@@ -8782,10 +8254,6 @@ static int __node_reclaim(struct pglist_data *pgdat, gfp_t gfp_mask, unsigned in
 	};
 	unsigned long pflags;
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_POOL_ASYNC_RECLAIM
-	if (sc.gfp_mask & POOL_USER_ALLOC_MASK)
-		sc.nr_to_reclaim = max(nr_pages, CHP_SWAP_CLUSTER_MAX);
-#endif
 	trace_mm_vmscan_node_reclaim_begin(pgdat->node_id, order,
 					   sc.gfp_mask);
 

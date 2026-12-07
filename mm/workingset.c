@@ -235,7 +235,6 @@ static void *lru_gen_eviction(struct folio *folio)
 
 	BUILD_BUG_ON(LRU_GEN_WIDTH + LRU_REFS_WIDTH > BITS_PER_LONG - EVICTION_SHIFT);
 
-	/* FIXME: chp doesn't care */
 	lruvec = mem_cgroup_lruvec(memcg, pgdat);
 	lrugen = &lruvec->lrugen;
 	min_seq = READ_ONCE(lrugen->min_seq[type]);
@@ -272,7 +271,6 @@ static void lru_gen_refault(struct folio *folio, void *shadow)
 	if (memcg_id != mem_cgroup_id(memcg))
 		goto unlock;
 
-	/* FIXME: chp doesn't care */
 	lruvec = mem_cgroup_lruvec(memcg, pgdat);
 	lrugen = &lruvec->lrugen;
 
@@ -369,12 +367,7 @@ void *workingset_eviction(struct folio *folio, struct mem_cgroup *target_memcg)
 	if (lru_gen_enabled())
 		return lru_gen_eviction(folio);
 
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-	if (ContPteExtLRUHugeFolio(folio))
-		lruvec = mem_cgroup_chp_lruvec(target_memcg, pgdat);
-	else
-#endif
-		lruvec = mem_cgroup_lruvec(target_memcg, pgdat);
+	lruvec = mem_cgroup_lruvec(target_memcg, pgdat);
 	/* XXX: target_memcg can be NULL, go through lruvec */
 	memcgid = mem_cgroup_id(lruvec_memcg(lruvec));
 	eviction = atomic_long_read(&lruvec->nonresident_age);
@@ -442,12 +435,7 @@ void workingset_refault(struct folio *folio, void *shadow)
 	eviction_memcg = mem_cgroup_from_id(memcgid);
 	if (!mem_cgroup_disabled() && !eviction_memcg)
 		goto out;
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-	if (ContPteExtLRUHugeFolio(folio))
-		eviction_lruvec = mem_cgroup_chp_lruvec(eviction_memcg, pgdat);
-	else
-#endif
-		eviction_lruvec = mem_cgroup_lruvec(eviction_memcg, pgdat);
+	eviction_lruvec = mem_cgroup_lruvec(eviction_memcg, pgdat);
 	refault = atomic_long_read(&eviction_lruvec->nonresident_age);
 
 	/*
@@ -478,12 +466,7 @@ void workingset_refault(struct folio *folio, void *shadow)
 	 */
 	nr = folio_nr_pages(folio);
 	memcg = folio_memcg(folio);
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-	if (ContPteExtLRUHugeFolio(folio))
-		lruvec = mem_cgroup_chp_lruvec(memcg, pgdat);
-	else
-#endif
-		lruvec = mem_cgroup_lruvec(memcg, pgdat);
+	lruvec = mem_cgroup_lruvec(memcg, pgdat);
 
 	mod_lruvec_state(lruvec, WORKINGSET_REFAULT_BASE + file, nr);
 	/*
@@ -624,10 +607,19 @@ static unsigned long count_shadow_nodes(struct shrinker *shrinker,
 	 * PAGE_SIZE / xa_nodes / node_entries * 8 / PAGE_SIZE
 	 */
 #ifdef CONFIG_MEMCG
-	if (sc->memcg) {
+	/*
+	 * Without kmem accounting shadow nodes are not charged to any memcg,
+	 * so they are all on the NUMA node's list. So the count above covers
+	 * the whole NUMA node, and the shrinker only runs for the root memcg,
+	 * whose local pages can be a small fraction of the node's when most
+	 * tasks run in child memcgs. Compare the shadow node count against the
+	 * memcg page count only when kmem accounting is enabled. Otherwise use
+	 * the NUMA node page count as is done without memcg.
+	 */
+	if (sc->memcg && !mem_cgroup_kmem_disabled()) {
 		struct lruvec *lruvec;
 		int i;
-		/* FIXME: chp doesn't care? */
+
 		lruvec = mem_cgroup_lruvec(sc->memcg, NODE_DATA(sc->nid));
 		for (pages = 0, i = 0; i < NR_LRU_LISTS; i++)
 			pages += lruvec_page_state_local(lruvec,

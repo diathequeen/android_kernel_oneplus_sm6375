@@ -325,8 +325,7 @@ struct mmu_gather {
 void tlb_flush_mmu(struct mmu_gather *tlb);
 
 static inline void __tlb_adjust_range(struct mmu_gather *tlb,
-				      unsigned long address,
-				      unsigned int range_size)
+		unsigned long address, unsigned long range_size)
 {
 	tlb->start = min(tlb->start, address);
 	tlb->end = max(tlb->end, address + range_size);
@@ -569,14 +568,6 @@ static inline void tlb_flush_p4d_range(struct mmu_gather *tlb,
 		tlb_flush_pte_range(tlb, address, PAGE_SIZE);	\
 		__tlb_remove_tlb_entry(tlb, ptep, address);	\
 	} while (0)
-
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-#define tlb_remove_cont_pte_tlb_entry(tlb, ptep, address)               \
-        do {                                                    \
-		tlb_flush_pte_range(tlb, address, HPAGE_CONT_PTE_SIZE); \
-		__tlb_remove_tlb_entry(tlb, ptep, address);     \
-	} while (0)
-#endif
 
 #define tlb_remove_huge_tlb_entry(h, tlb, ptep, address)	\
 	do {							\

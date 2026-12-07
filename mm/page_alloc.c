@@ -55,6 +55,7 @@
 #include <linux/debugobjects.h>
 #include <linux/kmemleak.h>
 #include <linux/compaction.h>
+#include <linux/crash_dump.h>
 #include <trace/events/kmem.h>
 #include <trace/events/oom.h>
 #include <linux/prefetch.h>
@@ -204,6 +205,33 @@ static DEFINE_MUTEX(pcp_batch_high_lock);
 #define pcp_spin_unlock(ptr)						\
 	pcpu_spin_unlock(lock, ptr)
 
+/*
+ * With the UP spinlock implementation, when we spin_lock(&pcp->lock) (for i.e.
+ * a potentially remote cpu drain) and get interrupted by an operation that
+ * attempts pcp_spin_trylock(), we can't rely on the trylock failure due to UP
+ * spinlock assumptions making the trylock a no-op. So we have to turn that
+ * spin_lock() to a spin_lock_irqsave(). This works because on UP there are no
+ * remote cpu's so we can only be locking the only existing local one.
+ */
+#if defined(CONFIG_SMP) || defined(CONFIG_PREEMPT_RT)
+static inline void __flags_noop(unsigned long *flags) { }
+#define pcp_spin_lock_maybe_irqsave(ptr, flags)		\
+({							\
+	 __flags_noop(&(flags));			\
+	 spin_lock(&(ptr)->lock);			\
+})
+#define pcp_spin_unlock_maybe_irqrestore(ptr, flags)	\
+({							\
+	 spin_unlock(&(ptr)->lock);			\
+	 __flags_noop(&(flags));			\
+})
+#else
+#define pcp_spin_lock_maybe_irqsave(ptr, flags)		\
+		spin_lock_irqsave(&(ptr)->lock, flags)
+#define pcp_spin_unlock_maybe_irqrestore(ptr, flags)	\
+		spin_unlock_irqrestore(&(ptr)->lock, flags)
+#endif
+
 #ifdef CONFIG_USE_PERCPU_NUMA_NODE_ID
 DEFINE_PER_CPU(int, numa_node);
 EXPORT_PER_CPU_SYMBOL(numa_node);
@@ -256,6 +284,12 @@ EXPORT_PER_CPU_SYMBOL(_numa_mem_);
 
 static DEFINE_MUTEX(pcpu_drain_mutex);
 
+struct per_cpu_zone_extra_data {
+	unsigned long	__percpu *pad;
+};
+
+static struct per_cpu_zone_extra_data zones_extra_data[__MAX_NR_ZONES];
+
 #ifdef CONFIG_GCC_PLUGIN_LATENT_ENTROPY
 volatile unsigned long latent_entropy __latent_entropy;
 EXPORT_SYMBOL(latent_entropy);
@@ -307,13 +341,6 @@ static int __init early_init_on_free(char *buf)
 	return kstrtobool(buf, &_init_on_free_enabled_early);
 }
 early_param("init_on_free", early_init_on_free);
-
-#ifdef CONFIG_BLOCKIO_UX_OPT
-void dm_bufio_shrink_scan_bypass(unsigned long task, bool *process)
-{
-	trace_android_vh_dm_bufio_shrink_scan_bypass((unsigned long)current, process);
-}
-#endif
 
 /*
  * A cached value of the page's pageblock's migratetype, used when the page is
@@ -432,14 +459,6 @@ const char * const migratetype_names[MIGRATE_TYPES] = {
 	"Isolate",
 #endif
 };
-
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-const char * const ext_migratetype_names[EXT_MIGRATE_TYPES] = {
-	"TripToQuad",
-	"QuadToTrip",
-};
-DEFINE_SPINLOCK(ext_mt_spinlock);
-#endif
 
 compound_page_dtor * const compound_page_dtors[NR_COMPOUND_DTORS] = {
 	[NULL_COMPOUND_DTOR] = NULL,
@@ -684,9 +703,7 @@ void set_pfnblock_flags_mask(struct page *page, unsigned long flags,
 
 	BUILD_BUG_ON(NR_PAGEBLOCK_BITS != 4);
 	BUILD_BUG_ON(MIGRATE_TYPES > (1 << PB_migratetype_bits));
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	BUILD_BUG_ON(MIGRATE_TYPES + EXT_MIGRATE_TYPES > (1 << PB_migratetype_bits));
-#endif
+
 	bitmap = get_pageblock_bitmap(page, pfn);
 	bitidx = pfn_to_bitidx(page, pfn);
 	word_bitidx = bitidx / BITS_PER_LONG;
@@ -708,19 +725,9 @@ void set_pageblock_migratetype(struct page *page, int migratetype)
 		     migratetype < MIGRATE_PCPTYPES))
 		migratetype = MIGRATE_UNMOVABLE;
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	CHP_BUG_ON(is_migrate_ext(get_pageblock_migratetype(page)) && !is_migrate_ext(migratetype));
-#endif
 	set_pfnblock_flags_mask(page, (unsigned long)migratetype,
 				page_to_pfn(page), MIGRATETYPE_MASK);
 }
-
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-static struct page *start_hpage;
-static struct page *end_hpage;
-static int triporder_pageblocknum;
-static int quadorder_pageblocknum;
-#endif
 
 #ifdef CONFIG_DEBUG_VM
 static int page_outside_zone_boundaries(struct zone *zone, struct page *page)
@@ -842,11 +849,6 @@ static inline int pindex_to_order(unsigned int pindex)
 
 static inline bool pcp_allowed_order(unsigned int order)
 {
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	/* ext_migratetypes don't support pcp yet */
-	if (order >= HPAGE_CONT_PTE_ORDER - 1)
-		return false;
-#endif
 	if (order <= PAGE_ALLOC_COSTLY_ORDER)
 		return true;
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
@@ -858,11 +860,7 @@ static inline bool pcp_allowed_order(unsigned int order)
 
 static inline void free_the_page(struct page *page, unsigned int order)
 {
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_EXT_MIGRATETYPE
-	if (pcp_allowed_order(order) && !is_migrate_ext(get_pageblock_migratetype(page))) /* Via pcp? */
-#else
-	if (pcp_allowed_order(order))	/* Via pcp? */
-#endif
+	if (pcp_allowed_order(order))		/* Via pcp? */
 		free_unref_page(page, order);
 	else
 		__free_pages_ok(page, order, FPI_NONE);
@@ -883,29 +881,13 @@ static inline void free_the_page(struct page *page, unsigned int order)
  * This usage means that zero-order pages may not be compound.
  */
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-extern bool cma_release(struct cma *cma, const struct page *pages, unsigned int count);
-#endif
-
 void free_compound_page(struct page *page)
 {
 	mem_cgroup_uncharge(page_folio(page));
-
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	if (within_cont_pte_cma(page_to_pfn(page)) && ContPteHugePageHead(page)) {
-		if (!is_migrate_cma_page(page))
-			pr_debug("@@@%s thp in cont_pte cma isn't CMA migratetype,type:%ld\n",
-					__func__, get_pageblock_migratetype(page));
-		if (!cma_release(cont_pte_cma, page, 1 << HPAGE_CONT_PTE_ORDER))
-			pr_err("@@@%s thp in cont_pte cma fails to release\n", __func__);
-		return;
-	}
-#endif
-
 	free_the_page(page, compound_order(page));
 }
 
-static void prep_compound_head(struct page *page, unsigned int order)
+void prep_compound_head(struct page *page, unsigned int order)
 {
 	set_compound_page_dtor(page, COMPOUND_PAGE_DTOR);
 	set_compound_order(page, order);
@@ -913,7 +895,7 @@ static void prep_compound_head(struct page *page, unsigned int order)
 	atomic_set(compound_pincount_ptr(page), 0);
 }
 
-static void prep_compound_tail(struct page *head, int tail_idx)
+void prep_compound_tail(struct page *head, int tail_idx)
 {
 	struct page *p = head + tail_idx;
 
@@ -927,17 +909,7 @@ void prep_compound_page(struct page *page, unsigned int order)
 	int i;
 	int nr_pages = 1 << order;
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	/*
-	 * for original thp, we always prepare thp immeidately after allocating
-	 * it. so there is zero user at that time. but for cont_pte, we are
-	 * setting thp afer compeleting io, filemap fault might be accessing
-	 * the page, thus we need atomic protection.
-	 */
-	PageCont(page) ? SetPageHead(page) : __SetPageHead(page);
-#else
 	__SetPageHead(page);
-#endif
 	for (i = 1; i < nr_pages; i++)
 		prep_compound_tail(page, i);
 
@@ -996,11 +968,7 @@ static inline bool set_page_guard(struct zone *zone, struct page *page,
 	INIT_LIST_HEAD(&page->buddy_list);
 	set_page_private(page, order);
 	/* Guard pages are not available for any usage */
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	if (!is_migrate_isolate(migratetype) && !is_migrate_ext(migratetype))
-#else
 	if (!is_migrate_isolate(migratetype))
-#endif
 		__mod_zone_freepage_state(zone, -(1 << order), migratetype);
 
 	return true;
@@ -1015,11 +983,7 @@ static inline void clear_page_guard(struct zone *zone, struct page *page,
 	__ClearPageGuard(page);
 
 	set_page_private(page, 0);
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	if (!is_migrate_isolate(migratetype) && !is_migrate_ext(migratetype))
-#else
 	if (!is_migrate_isolate(migratetype))
-#endif
 		__mod_zone_freepage_state(zone, (1 << order), migratetype);
 }
 #else
@@ -1116,11 +1080,6 @@ compaction_capture(struct capture_control *capc, struct page *page,
 	    is_migrate_isolate(migratetype))
 		return false;
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	if (is_migrate_ext(migratetype))
-		return false;
-#endif
-
 	/*
 	 * Do not let lower order allocations pollute a movable pageblock.
 	 * This might let an unmovable request use a reclaimable pageblock
@@ -1154,19 +1113,6 @@ static inline void add_to_free_list(struct page *page, struct zone *zone,
 {
 	struct free_area *area = &zone->free_area[order];
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	if (is_migrate_ext(migratetype)) {
-		int idx = migratetype - MIGRATE_TRIPORDER;
-		struct ext_free_area *ext_area = &ext_free_area[order];
-
-		CHP_BUG_ON(zone_idx(zone) != ZONE_NORMAL);
-		list_add(&page->buddy_list, &ext_area->free_list[idx]);
-		ext_area->nr_free++;
-		if (order >= HPAGE_CONT_PTE_ORDER)
-			ext_mt_order4_nr_free += 1 << (order - HPAGE_CONT_PTE_ORDER);
-		return;
-	}
-#endif
 	list_add(&page->buddy_list, &area->free_list[migratetype]);
 	area->nr_free++;
 }
@@ -1176,20 +1122,6 @@ static inline void add_to_free_list_tail(struct page *page, struct zone *zone,
 					 unsigned int order, int migratetype)
 {
 	struct free_area *area = &zone->free_area[order];
-
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	if (is_migrate_ext(migratetype)) {
-		int idx = migratetype - MIGRATE_TRIPORDER;
-		struct ext_free_area *ext_area = &ext_free_area[order];
-
-		CHP_BUG_ON(zone_idx(zone) != ZONE_NORMAL);
-		list_add_tail(&page->buddy_list, &ext_area->free_list[idx]);
-		ext_area->nr_free++;
-		if (order >= HPAGE_CONT_PTE_ORDER)
-			ext_mt_order4_nr_free += 1 << (order - HPAGE_CONT_PTE_ORDER);
-		return;
-	}
-#endif
 
 	list_add_tail(&page->buddy_list, &area->free_list[migratetype]);
 	area->nr_free++;
@@ -1205,35 +1137,12 @@ static inline void move_to_free_list(struct page *page, struct zone *zone,
 {
 	struct free_area *area = &zone->free_area[order];
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	if (is_migrate_ext(migratetype)) {
-		int idx = migratetype - MIGRATE_TRIPORDER;
-		struct ext_free_area *ext_area = &ext_free_area[order];
-
-		CHP_BUG_ON(zone_idx(zone) != ZONE_NORMAL);
-		spin_lock(&ext_mt_spinlock);
-		list_move_tail(&page->buddy_list, &ext_area->free_list[idx]);
-		spin_unlock(&ext_mt_spinlock);
-		return;
-	}
-#endif
-
 	list_move_tail(&page->buddy_list, &area->free_list[migratetype]);
 }
 
 static inline void del_page_from_free_list(struct page *page, struct zone *zone,
 					   unsigned int order)
 {
-	/* ext_migratetype shouldn't been in normal buddy list */
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	if (is_migrate_ext(get_pageblock_migratetype(page))) {
-		pr_err("@@@FIXME %s mismatched ext-migratetype, order:%d mt:%lu\n", __func__,
-			order, get_pageblock_migratetype(page));
-		dump_page(page, "mismatched ext-migratetype");
-		CHP_BUG_ON(1);
-	}
-#endif
-
 	/* clear reported state and update reported page count */
 	if (page_reported(page))
 		__ClearPageReported(page);
@@ -1241,27 +1150,8 @@ static inline void del_page_from_free_list(struct page *page, struct zone *zone,
 	list_del(&page->buddy_list);
 	__ClearPageBuddy(page);
 	set_page_private(page, 0);
-
 	zone->free_area[order].nr_free--;
 }
-
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-static inline void del_page_from_ext_free_list(struct page *page, struct zone *zone,
-					   unsigned int order)
-{
-	/* clear reported state and update reported page count */
-	if (page_reported(page))
-		__ClearPageReported(page);
-
-	list_del(&page->buddy_list);
-	__ClearPageBuddy(page);
-	set_page_private(page, 0);
-	ext_free_area[order].nr_free--;
-
-	if (order >= HPAGE_CONT_PTE_ORDER)
-		ext_mt_order4_nr_free -= 1 << (order - HPAGE_CONT_PTE_ORDER);
-}
-#endif
 
 /*
  * If this is not the largest possible page, check if the buddy
@@ -1323,51 +1213,27 @@ static inline void __free_one_page(struct page *page,
 	struct page *buddy;
 	bool to_tail;
 	bool bypass = false;
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	int max_order = MAX_ORDER;
-#endif
 
 	trace_android_vh_free_one_page_bypass(page, zone, order,
 		migratetype, (int)fpi_flags, &bypass);
+
 	if (bypass)
 		return;
-
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	/* we only merge 3-order to 4-order, don't go into 5-order and above */
-	if (is_migrate_ext(migratetype)) {
-		max_order = HPAGE_CONT_PTE_ORDER + 1;
-		spin_lock(&ext_mt_spinlock);
-	}
-	CHP_BUG_ON(is_migrate_ext(get_pageblock_migratetype(page)) &&
-		get_pageblock_migratetype(page) != migratetype);
-#endif
 
 	VM_BUG_ON(!zone_is_initialized(zone));
 	VM_BUG_ON_PAGE(page->flags & PAGE_FLAGS_CHECK_AT_PREP, page);
 
 	VM_BUG_ON(migratetype == -1);
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	if (!is_migrate_isolate(migratetype) && !is_migrate_ext(migratetype))
-#else
 	if (likely(!is_migrate_isolate(migratetype)))
-#endif
 		__mod_zone_freepage_state(zone, 1 << order, migratetype);
 
 	VM_BUG_ON_PAGE(pfn & ((1 << order) - 1), page);
 	VM_BUG_ON_PAGE(bad_range(zone, page), page);
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-     while (order < max_order - 1) {
-#else
-     while (order < MAX_ORDER - 1) {
-#endif
+	while (order < MAX_ORDER - 1) {
 		if (compaction_capture(capc, page, order, migratetype)) {
 			__mod_zone_freepage_state(zone, -(1 << order),
 								migratetype);
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-			if (is_migrate_ext(migratetype))
-				spin_unlock(&ext_mt_spinlock);
-#endif
 			return;
 		}
 
@@ -1397,11 +1263,6 @@ static inline void __free_one_page(struct page *page,
 		if (page_is_guard(buddy))
 			clear_page_guard(zone, buddy, order, migratetype);
 		else
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-			if (is_migrate_ext(migratetype))
-				del_page_from_ext_free_list(buddy, zone, order);
-			else
-#endif
 			del_page_from_free_list(buddy, zone, order);
 		combined_pfn = buddy_pfn & pfn;
 		page = page + (combined_pfn - pfn);
@@ -1410,14 +1271,6 @@ static inline void __free_one_page(struct page *page,
 	}
 
 done_merging:
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	if (is_migrate_ext(migratetype)) {
-		set_buddy_order(page, order);
-		add_to_free_list(page, zone, order, migratetype);
-		spin_unlock(&ext_mt_spinlock);
-		return;
-	}
-#endif
 	set_buddy_order(page, order);
 
 	if (fpi_flags & FPI_TO_TAIL)
@@ -1472,18 +1325,9 @@ int split_free_page(struct page *free_page,
 	}
 
 	mt = get_pageblock_migratetype(free_page);
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	if (!is_migrate_isolate(mt) && !is_migrate_ext(mt))
-#else
 	if (likely(!is_migrate_isolate(mt)))
-#endif
 		__mod_zone_freepage_state(zone, -(1UL << order), mt);
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	if (is_migrate_ext(mt))
-		del_page_from_ext_free_list(free_page, zone, order);
-	else
-#endif
 	del_page_from_free_list(free_page, zone, order);
 	for (pfn = free_page_pfn;
 	     pfn < free_page_pfn + (1UL << order);) {
@@ -1697,31 +1541,6 @@ static __always_inline bool free_pages_prepare(struct page *page,
 		return false;
 	}
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	if (PageCont(page) && order != HPAGE_CONT_PTE_ORDER) {
-		pr_err("@@@FIXME:%s freeing basepage in ContPte Pages:%px pfn:%lx\n",
-				__func__, page, page_to_pfn(page));
-		dump_page(page, "freeing basepage");
-	}
-
-	if (PageCont(page) && PageHead(page)) {
-		int i;
-		bool bug = false;
-
-		for (i = 0; i < (1 << order); i++) {
-			if (atomic_read(&page[i]._mapcount) >= 0) {
-				pr_err("@@@FIXME:%s freeing subpage-mapped ContPte Pages:%px pfn:%lx i:%d\n",
-						__func__, page, page_to_pfn(page), i);
-				bug = true;
-			}
-
-		}
-		if (bug)
-			dump_page(page, "free subpage-mapped hugepage");
-		CHP_BUG_ON(bug);
-	}
-#endif
-
 	/*
 	 * Check tail pages before head page information is cleared to
 	 * avoid checking PageCompound for order-0 pages.
@@ -1733,12 +1552,7 @@ static __always_inline bool free_pages_prepare(struct page *page,
 		VM_BUG_ON_PAGE(compound && compound_order(page) != order, page);
 
 		if (compound) {
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-			if (TestClearPageDoubleMap(page))
-				atomic_long_dec(&cont_pte_double_map_count);
-#else
 			ClearPageDoubleMap(page);
-#endif
 			ClearPageHasHWPoisoned(page);
 		}
 		for (i = 1; i < (1 << order); i++) {
@@ -1749,6 +1563,7 @@ static __always_inline bool free_pages_prepare(struct page *page,
 				continue;
 			}
 			(page + i)->flags &= ~PAGE_FLAGS_CHECK_AT_PREP;
+			trace_android_vh_mm_free_page(page + i);
 		}
 	}
 	if (PageMappingFlags(page))
@@ -1762,6 +1577,8 @@ static __always_inline bool free_pages_prepare(struct page *page,
 
 	page_cpupid_reset_last(page);
 	page->flags &= ~PAGE_FLAGS_CHECK_AT_PREP;
+	trace_android_vh_mm_free_page(page);
+	page->private = 0;
 	reset_page_owner(page, order);
 	free_page_pinner(page, order);
 	page_table_check_free(page, order);
@@ -1799,20 +1616,6 @@ static __always_inline bool free_pages_prepare(struct page *page,
 	 * happen after this.
 	 */
 	arch_free_page(page, order);
-
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	if (PageCont(page)) {
-		int i;
-
-		/* we never free a cont_pte separately, once it is true, sth is wrong */
-		CHP_BUG_ON(order != HPAGE_CONT_PTE_ORDER);
-
-		for (i = 0; i < (1 << order); i++) {
-			ClearPageCont(page + i);
-			ClearPageContIODoing(page + i);
-		}
-	}
-#endif
 
 	debug_pagealloc_unmap_pages(page, 1 << order);
 
@@ -1951,8 +1754,8 @@ static void free_one_page(struct zone *zone,
 	spin_unlock_irqrestore(&zone->lock, flags);
 }
 
-static void __meminit __init_single_page(struct page *page, unsigned long pfn,
-				unsigned long zone, int nid)
+void __meminit __init_single_page(struct page *page, unsigned long pfn,
+				  unsigned long zone, int nid)
 {
 	mm_zero_struct_page(page);
 	set_page_links(page, zone, nid, pfn);
@@ -2032,28 +1835,12 @@ static void __free_pages_ok(struct page *page, unsigned int order,
 	int migratetype;
 	unsigned long pfn = page_to_pfn(page);
 	struct zone *zone = page_zone(page);
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-        bool cont_pte = PageCont(page) && (PageTransCompound(page) || PageContExtAlloc(page));
-#endif
 	bool skip_free_unref_page = false;
 
 	if (!free_pages_prepare(page, order, true, fpi_flags))
 		return;
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	if (cont_pte) {
-		mod_chp_page_state(page, -1);
-		if (within_cont_pte_cma(page_to_pfn(page))) {
-			SetPageContRefill(page);
-			return;
-		}
-		if(TestClearPageContExtAlloc(page))
-			count_vm_chp_event(CHP_REFILL_EXTALLOC);
-	}
-#endif
-
 	migratetype = get_pfnblock_migratetype(page, pfn);
-
 	trace_android_vh_free_unref_page_bypass(page, order, migratetype, &skip_free_unref_page);
 	if (skip_free_unref_page)
 		return;
@@ -2159,41 +1946,6 @@ void __init memblock_free_pages(struct page *page, unsigned long pfn,
 		/* KMSAN will take care of these pages. */
 		return;
 	}
-
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_EXT_MIGRATETYPE
-	/* while booting the system, steal some pageblock for hugepages */
-	if (cont_pte_huge_page_enabled() && pageblock_aligned(pfn) && page_zone_id(page) == ZONE_NORMAL &&
-	    get_pageblock_migratetype(page) == MIGRATE_MOVABLE &&
-	    order == MAX_ORDER - 1) {
-		int i, max_buddy = 1 << (MAX_ORDER - 1);
-		int pool_pageblock = cont_pte_pool_cma_size >> (PAGE_SHIFT + pageblock_order);
-		int trip_max = pool_pageblock / 4;
-		int quad_max = pool_pageblock - trip_max;
-
-		if (quadorder_pageblocknum < quad_max || triporder_pageblocknum < trip_max) {
-			for (i = 0; i < max_buddy; i += pageblock_nr_pages) {
-				if (triporder_pageblocknum < trip_max) {
-					set_pageblock_migratetype(page + i, MIGRATE_TRIPORDER);
-					if (triporder_pageblocknum == 0)
-						start_hpage = page + i;
-					triporder_pageblocknum++;
-				} else if (quadorder_pageblocknum < quad_max) {
-					set_pageblock_migratetype(page + i, MIGRATE_QUADORDER);
-					quadorder_pageblocknum++;
-				}
-			}
-			/* reservation is done */
-			if (quadorder_pageblocknum == quad_max) {
-				end_hpage = page + i;
-
-				pr_info("CHP: %s Reserved ext_migratetype at %llu-%llu pool size:%lx max_buddy:%d pageblock:%lu\n",
-						__func__, page_to_phys(start_hpage), page_to_phys(end_hpage),
-						cont_pte_pool_cma_size, max_buddy, pageblock_nr_pages);
-			}
-		}
-	}
-#endif
-
 	__free_pages_core(page, order);
 }
 
@@ -2923,7 +2675,7 @@ inline void post_alloc_hook(struct page *page, unsigned int order,
 	page_table_check_alloc(page, order);
 }
 
-static void prep_new_page(struct page *page, unsigned int order, gfp_t gfp_flags,
+void prep_new_page(struct page *page, unsigned int order, gfp_t gfp_flags,
 							unsigned int alloc_flags)
 {
 	post_alloc_hook(page, order, gfp_flags);
@@ -2942,66 +2694,8 @@ static void prep_new_page(struct page *page, unsigned int order, gfp_t gfp_flags
 	else
 		clear_page_pfmemalloc(page);
 	trace_android_vh_test_clear_look_around_ref(page);
-#ifdef CONFIG_BLOCKIO_UX_OPT
-	__ClearPageProtect(page);
-#endif
 }
-
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-static __always_inline
-struct page *__rmqueue_ext_migratetype_descending(struct zone *zone, int order)
-{
-	unsigned int current_order;
-	struct page *page = NULL;
-
-	if (zone_idx(zone) == ZONE_NORMAL) {
-		struct ext_free_area *ext_area;
-		int mt;
-		/* try 4order migratetype then 3order */
-		for (mt = MIGRATE_QUADORDER; mt >= MIGRATE_TRIPORDER; mt--) {
-			for (current_order = order; current_order < MAX_ORDER; ++current_order) {
-				ext_area = &ext_free_area[current_order];
-				page = get_page_from_ext_free_area(ext_area, mt);
-				if (!page)
-					continue;
-				del_page_from_ext_free_list(page, zone, current_order);
-				expand(zone, page, order, current_order, mt);
-				set_pcppage_migratetype(page, mt);
-				return page;
-			}
-		}
-	}
-
-	return page;
-}
-
-static __always_inline
-struct page *__rmqueue_ext_migratetype_ascending(struct zone *zone, int order)
-{
-	unsigned int current_order;
-	struct page *page = NULL;
-
-	if (zone_idx(zone) == ZONE_NORMAL) {
-		struct ext_free_area *ext_area;
-		int mt;
-		/* try 3order migratetype then 4order */
-		for (mt = MIGRATE_TRIPORDER; mt <= MIGRATE_QUADORDER; mt++) {
-			for (current_order = order; current_order < MAX_ORDER; ++current_order) {
-				ext_area = &ext_free_area[current_order];
-				page = get_page_from_ext_free_area(ext_area, mt);
-				if (!page)
-					continue;
-				del_page_from_ext_free_list(page, zone, current_order);
-				expand(zone, page, order, current_order, mt);
-				set_pcppage_migratetype(page, mt);
-				return page;
-			}
-		}
-	}
-
-	return page;
-}
-#endif
+EXPORT_SYMBOL_GPL(prep_new_page);
 
 /*
  * Go through the free lists for the given migratetype and remove
@@ -3171,10 +2865,17 @@ static inline bool boost_watermark(struct zone *zone)
 
 	if (!watermark_boost_factor)
 		return false;
+
+	/*
+	 * A kdump capture kernel exits before a boost can pay off, while
+	 * the raised watermark can exceed the memory left for the dump.
+	 */
+	if (is_kdump_kernel())
+		return false;
+
 	/*
 	 * Don't bother in zones that are unlikely to produce results.
-	 * On small machines, including kdump capture kernels running
-	 * in a small area, boosting the watermark can cause an out of
+	 * On small machines, boosting the watermark can cause an out of
 	 * memory situation immediately.
 	 */
 	if ((pageblock_nr_pages * 4) > zone_managed_pages(zone))
@@ -3300,10 +3001,7 @@ int find_suitable_fallback(struct free_area *area, unsigned int order,
 
 	if (area->nr_free == 0)
 		return -1;
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	if (migratetype >= MIGRATE_TYPES)
-		return -1;
-#endif
+
 	*can_steal = false;
 	for (i = 0;; i++) {
 		fallback_mt = fallbacks[migratetype][i];
@@ -3692,6 +3390,8 @@ static struct list_head *get_populated_pcp_list(struct zone *zone,
 		if (!list_empty(list))
 			return list;
 
+		trace_android_vh_nr_pcp_alloc(pcp, zone, &(zones_extra_data[zone_idx(zone)].pad),
+			order, &batch);
 		/*
 		 * Scale batch relative to order if batch implies
 		 * free pages can be stored on the PCP. Batch can
@@ -3701,7 +3401,7 @@ static struct list_head *get_populated_pcp_list(struct zone *zone,
 		 */
 		if (batch > 1)
 			batch = max(batch >> order, 2);
-		alloced = rmqueue_bulk(zone, order, pcp->batch, list, migratetype, alloc_flags);
+		alloced = rmqueue_bulk(zone, order, batch, list, migratetype, alloc_flags);
 
 		pcp->count += alloced << order;
 		if (list_empty(list))
@@ -3718,14 +3418,15 @@ static struct list_head *get_populated_pcp_list(struct zone *zone,
  */
 void drain_zone_pages(struct zone *zone, struct per_cpu_pages *pcp)
 {
+	unsigned long UP_flags;
 	int to_drain, batch;
 
 	batch = READ_ONCE(pcp->batch);
 	to_drain = min(pcp->count, batch);
 	if (to_drain > 0) {
-		spin_lock(&pcp->lock);
+		pcp_spin_lock_maybe_irqsave(pcp, UP_flags);
 		free_pcppages_bulk(zone, to_drain, pcp, 0);
-		spin_unlock(&pcp->lock);
+		pcp_spin_unlock_maybe_irqrestore(pcp, UP_flags);
 	}
 }
 #endif
@@ -3736,10 +3437,11 @@ void drain_zone_pages(struct zone *zone, struct per_cpu_pages *pcp)
 static void drain_pages_zone(unsigned int cpu, struct zone *zone)
 {
 	struct per_cpu_pages *pcp = per_cpu_ptr(zone->per_cpu_pageset, cpu);
+	unsigned long UP_flags;
 	int count;
 
 	do {
-		spin_lock(&pcp->lock);
+		pcp_spin_lock_maybe_irqsave(pcp, UP_flags);
 		count = pcp->count;
 		if (count) {
 			int to_drain = min(count,
@@ -3748,7 +3450,7 @@ static void drain_pages_zone(unsigned int cpu, struct zone *zone)
 			free_pcppages_bulk(zone, to_drain, pcp, 0);
 			count -= to_drain;
 		}
-		spin_unlock(&pcp->lock);
+		pcp_spin_unlock_maybe_irqrestore(pcp, UP_flags);
 	} while (count);
 }
 
@@ -3988,6 +3690,8 @@ static void free_unref_page_commit(struct zone *zone, struct per_cpu_pages *pcp,
 	int pindex;
 	bool free_high;
 
+	trace_android_vh_pcp_alloc_factor_adjust(zone, zones_extra_data[zone_idx(zone)].pad,
+			pcp, page, migratetype, order);
 	__count_vm_events(PGFREE, 1 << order);
 	pindex = order_to_pindex(migratetype, order);
 	list_add(&page->pcp_list, &pcp->lists[pindex]);
@@ -4037,19 +3741,11 @@ void free_unref_page(struct page *page, unsigned int order)
 	 * excessively into the page allocator
 	 */
 	migratetype = pcpmigratetype = get_pcppage_migratetype(page);
-
 	if (unlikely(migratetype > MIGRATE_RECLAIMABLE)) {
 		if (unlikely(is_migrate_isolate(migratetype))) {
 			free_one_page(page_zone(page), page, pfn, order, migratetype, FPI_NONE);
 			return;
 		}
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_EXT_MIGRATETYPE
-		if (unlikely(is_migrate_ext(migratetype))) /* Via pcp? */ {
-			free_one_page(page_zone(page), page, pfn, order, migratetype, FPI_NONE);
-			return;
-		}
-#endif
-
 		if (pcpmigratetype == MIGRATE_HIGHATOMIC)
 			pcpmigratetype = MIGRATE_MOVABLE;
 	}
@@ -4077,6 +3773,7 @@ void free_unref_page_list(struct list_head *list)
 	struct zone *locked_zone = NULL;
 	int batch_count = 0;
 	int migratetype;
+	bool skip_free = false;
 
 	/* Prepare pages for freeing */
 	list_for_each_entry_safe(page, next, list, lru) {
@@ -4096,14 +3793,11 @@ void free_unref_page_list(struct list_head *list)
 			free_one_page(page_zone(page), page, pfn, 0, migratetype, FPI_NONE);
 			continue;
 		}
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_EXT_MIGRATETYPE
-		if (unlikely(is_migrate_ext(migratetype))) /* Via pcp? */ {
-			list_del(&page->lru);
-			free_one_page(page_zone(page), page, pfn, 0, migratetype, FPI_NONE);
-			continue;
-		}
-#endif
 	}
+
+	trace_android_vh_free_unref_page_list_bypass(list, &skip_free);
+	if (skip_free)
+		return;
 
 	list_for_each_entry_safe(page, next, list, lru) {
 		struct zone *zone = page_zone(page);
@@ -4203,19 +3897,10 @@ int __isolate_free_page(struct page *page, unsigned int order)
 		watermark = zone->_watermark[WMARK_MIN] + (1UL << order);
 		if (!zone_watermark_ok(zone, 0, watermark, 0, ALLOC_CMA))
 			return 0;
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-		if (!is_migrate_ext(mt))
-#endif
+
 		__mod_zone_freepage_state(zone, -(1UL << order), mt);
 	}
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	if (is_migrate_ext(mt)) {
-		spin_lock(&ext_mt_spinlock);
-		del_page_from_ext_free_list(page, zone, order);
-		spin_unlock(&ext_mt_spinlock);
-	} else
-#endif
 	del_page_from_free_list(page, zone, order);
 
 	/*
@@ -4320,7 +4005,9 @@ struct page *rmqueue_buddy(struct zone *preferred_zone, struct zone *zone,
 			 * reserves as failing now is worse than failing a
 			 * high-order atomic allocation in the future.
 			 */
-			if (!page && (alloc_flags & (ALLOC_OOM|ALLOC_NON_BLOCK)))
+			if (!page &&
+			    ((alloc_flags & ALLOC_OOM) ||
+			     (alloc_flags & ALLOC_MASK_ATOMIC) == ALLOC_MASK_ATOMIC))
 				page = __rmqueue_smallest(zone, order, MIGRATE_HIGHATOMIC);
 
 			if (!page) {
@@ -4328,9 +4015,6 @@ struct page *rmqueue_buddy(struct zone *preferred_zone, struct zone *zone,
 				return NULL;
 			}
 		}
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-		if (!is_migrate_ext(get_pageblock_migratetype(page)))
-#endif
 		__mod_zone_freepage_state(zone, -(1 << order),
 					  get_pcppage_migratetype(page));
 		spin_unlock_irqrestore(&zone->lock, flags);
@@ -4786,7 +4470,6 @@ static inline unsigned int gfp_to_alloc_flags_cma(gfp_t gfp_mask,
 #endif
 	return alloc_flags;
 }
-static inline unsigned int gfp_to_alloc_flags(gfp_t gfp_mask, unsigned int order);
 
 /*
  * get_page_from_freelist goes through the zonelist trying to allocate
@@ -5068,7 +4751,6 @@ __alloc_pages_may_oom(gfp_t gfp_mask, unsigned int order,
 		goto out;
 	if (pm_suspended_storage())
 		goto out;
-
 	/*
 	 * XXX: GFP_NOFS allocations should rather fail than rely on
 	 * other request to make a forward progress.
@@ -5403,8 +5085,10 @@ __alloc_pages_direct_reclaim(gfp_t gfp_mask, unsigned int order,
 	unsigned long pflags;
 	bool drained = false;
 	bool skip_pcp_drain = false;
+	u64 stime = 0;
 
 	trace_android_vh_mm_alloc_pages_direct_reclaim_enter(order);
+	trace_android_vh_mm_direct_reclaim_start(&stime);
 	psi_memstall_enter(&pflags);
 	*did_some_progress = __perform_reclaim(gfp_mask, order, ac);
 	if (unlikely(!(*did_some_progress)))
@@ -5420,9 +5104,6 @@ retry:
 	 */
 	if (!page && !drained) {
 		unreserve_highatomic_pageblock(ac, false);
-#ifndef CONFIG_BLOCKIO_UX_OPT
-		drain_all_pages(NULL);
-#endif
 		trace_android_vh_drain_all_pages_bypass(gfp_mask, order,
 			alloc_flags, ac->migratetype, *did_some_progress, &skip_pcp_drain);
 		if (!skip_pcp_drain)
@@ -5434,6 +5115,7 @@ retry:
 out:
 	psi_memstall_leave(&pflags);
 	trace_android_vh_mm_alloc_pages_direct_reclaim_exit(*did_some_progress, retry_times);
+	trace_android_vh_mm_direct_reclaim_end(order, stime);
 	return page;
 }
 
@@ -5486,7 +5168,7 @@ gfp_to_alloc_flags(gfp_t gfp_mask, unsigned int order)
 		if (!(gfp_mask & __GFP_NOMEMALLOC)) {
 			alloc_flags |= ALLOC_NON_BLOCK;
 
-			if (order > 0)
+			if (order > 0 && (alloc_flags & ALLOC_MIN_RESERVE))
 				alloc_flags |= ALLOC_HIGHATOMIC;
 		}
 
@@ -5671,7 +5353,7 @@ __alloc_pages_slowpath(gfp_t gfp_mask, unsigned int order,
 	const bool costly_order = order > PAGE_ALLOC_COSTLY_ORDER;
 	struct page *page = NULL;
 	unsigned int alloc_flags;
-	unsigned long did_some_progress;
+	unsigned long did_some_progress = 0;
 	enum compact_priority compact_priority;
 	enum compact_result compact_result;
 	int compaction_retries;
@@ -5681,6 +5363,10 @@ __alloc_pages_slowpath(gfp_t gfp_mask, unsigned int order,
 	int reserve_flags;
 	unsigned long alloc_start = jiffies;
 	bool should_alloc_retry = false;
+	unsigned long pages_reclaimed = 0;
+	int retry_loop_count = 0;
+	u64 stime = 0;
+
 	/*
 	 * We also sanity check to catch abuse of atomic reserves being used by
 	 * callers that are not in atomic context.
@@ -5688,6 +5374,8 @@ __alloc_pages_slowpath(gfp_t gfp_mask, unsigned int order,
 	if (WARN_ON_ONCE((gfp_mask & (__GFP_ATOMIC|__GFP_DIRECT_RECLAIM)) ==
 				(__GFP_ATOMIC|__GFP_DIRECT_RECLAIM)))
 		gfp_mask &= ~__GFP_ATOMIC;
+
+	trace_android_vh_alloc_pages_slowpath_start(&stime);
 
 restart:
 	compaction_retries = 0;
@@ -5786,6 +5474,20 @@ restart:
 				goto nopage;
 
 			/*
+			 * THP page faults may attempt local node only first,
+			 * but are then allowed to only compact, not reclaim,
+			 * see alloc_pages_mpol().
+			 *
+			 * Compaction can fail for other reasons than those
+			 * checked above and we don't want such THP allocations
+			 * to put reclaim pressure on a single node in a
+			 * situation where other nodes might have plenty of
+			 * available memory.
+			 */
+			if (gfp_mask & __GFP_THISNODE)
+				goto nopage;
+
+			/*
 			 * Looks like reclaim/compaction is worth trying, but
 			 * sync compaction could be very expensive, so keep
 			 * using async compaction.
@@ -5795,6 +5497,7 @@ restart:
 	}
 
 retry:
+	retry_loop_count++;
 	/*
 	 * Deal with possible cpuset update races or zonelist updates to avoid
 	 * infinite retries.
@@ -5842,32 +5545,6 @@ retry:
 	if (page)
 		goto got_pg;
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	/*
-	 * we have *so many* free extmigratetype, don't struggle with reclaim and compact
-	 */
-	if (!page && order == HPAGE_CONT_PTE_ORDER - 1 && (gfp_mask & __GFP_COMP) && allow_3order_use_extmigratetype_early()) {
-		pg_data_t *pgdat = NODE_DATA(0);
-		struct zone *zone = &pgdat->node_zones[ZONE_NORMAL];
-		page = NULL;
-
-		if (ac->highest_zoneidx >= ZONE_NORMAL) {
-			unsigned long flags;
-
-			spin_lock_irqsave(&ext_mt_spinlock, flags);
-			page = __rmqueue_ext_migratetype_ascending(zone, order);
-			spin_unlock_irqrestore(&ext_mt_spinlock, flags);
-		}
-
-		if (page) {
-			pr_debug_ratelimited("CHP: early getting 3-order from ext_migratetype:%lx\n", (unsigned long)page);
-			ext_mt_order3_nr_early++;
-			prep_new_page(page, order, gfp_mask, alloc_flags);
-			return page;
-		}
-	}
-#endif
-
 	trace_android_vh_should_alloc_pages_retry(gfp_mask, order, &alloc_flags,
 		ac->migratetype, ac->preferred_zoneref->zone, &page, &should_alloc_retry);
 	if (should_alloc_retry)
@@ -5876,6 +5553,7 @@ retry:
 	/* Try direct reclaim and then allocating */
 	page = __alloc_pages_direct_reclaim(gfp_mask, order, alloc_flags, ac,
 							&did_some_progress);
+	pages_reclaimed += did_some_progress;
 	if (page)
 		goto got_pg;
 
@@ -5884,32 +5562,6 @@ retry:
 					compact_priority, &compact_result);
 	if (page)
 		goto got_pg;
-
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	/*
-	 * we have failed to get 3-order memory from normal buddy, let's
-	 * have a go in the ext 3order migratetype buddy
-	 */
-	if (!page && order == HPAGE_CONT_PTE_ORDER - 1 && (gfp_mask & __GFP_COMP) && allow_3order_use_extmigratetype_later()) {
-		pg_data_t *pgdat = NODE_DATA(0);
-		struct zone *zone = &pgdat->node_zones[ZONE_NORMAL];
-		page = NULL;
-
-		if (ac->highest_zoneidx >= ZONE_NORMAL) {
-			unsigned long flags;
-
-			spin_lock_irqsave(&ext_mt_spinlock, flags);
-			page = __rmqueue_ext_migratetype_ascending(zone, order);
-			spin_unlock_irqrestore(&ext_mt_spinlock, flags);
-		}
-		if (page) {
-			pr_debug_ratelimited("CHP: later getting 3-order from ext_migratetype:%lx\n", (unsigned long)page);
-			ext_mt_order3_nr_later++;
-			prep_new_page(page, order, gfp_mask, alloc_flags);
-			return page;
-		}
-	}
-#endif
 
 	/* Do not loop if specifically requested */
 	if (gfp_mask & __GFP_NORETRY)
@@ -6025,6 +5677,8 @@ fail:
 			"page allocation failure: order:%u", order);
 got_pg:
 	trace_android_vh_alloc_pages_slowpath(gfp_mask, order, alloc_start);
+	trace_android_vh_alloc_pages_slowpath_end(&gfp_mask, order, alloc_start,
+			stime, did_some_progress, pages_reclaimed, retry_loop_count);
 	return page;
 }
 
@@ -6245,28 +5899,20 @@ EXPORT_SYMBOL_GPL(__alloc_pages_bulk);
 struct page *__alloc_pages(gfp_t gfp, unsigned int order, int preferred_nid,
 							nodemask_t *nodemask)
 {
-	struct page *page;
+	struct page *page = NULL;
 	unsigned int alloc_flags = ALLOC_WMARK_LOW;
 	gfp_t alloc_gfp; /* The gfp_t that was actually used for allocation */
 	struct alloc_context ac = { };
+	u64 stime = 0;
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	bool chp_alloc = false;
-
-	if (unlikely(order >= MAX_ORDER)) {
-		page = alloc_chp_ext(gfp, &order);
-		if (page)
-			return page;
-	}
-	if (gfp & ___GFP_CHP && order == HPAGE_CONT_PTE_ORDER)
-		chp_alloc = true;
-#endif
 	/*
 	 * There are several places where we assume that the order value is sane
 	 * so bail out early if the request is out of bound.
 	 */
 	if (WARN_ON_ONCE_GFP(order >= MAX_ORDER, gfp))
 		return NULL;
+
+	trace_android_vh_alloc_pages_start(&stime);
 
 	gfp &= gfp_allowed_mask;
 	/*
@@ -6282,34 +5928,14 @@ struct page *__alloc_pages(gfp_t gfp, unsigned int order, int preferred_nid,
 			&alloc_gfp, &alloc_flags))
 		return NULL;
 
+	trace_android_rvh_try_alloc_pages_gfp(&page, order, gfp, gfp_zone(gfp));
+	if (page)
+		goto out;
 	/*
 	 * Forbid the first pass from falling back to types that fragment
 	 * memory until all local zones are considered.
 	 */
 	alloc_flags |= alloc_flags_nofragment(ac.preferred_zoneref->zone, gfp);
-
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	if (chp_alloc) {
-		pg_data_t *pgdat = NODE_DATA(0);
-		struct zone *zone = &pgdat->node_zones[ZONE_NORMAL];
-		page = NULL;
-
-		/* chp allocation, zone watermark&slowpath don't apply */
-		if (ac.highest_zoneidx >= ZONE_NORMAL) {
-			unsigned long flags;
-
-			CHP_BUG_ON(order != HPAGE_CONT_PTE_ORDER);
-
-			spin_lock_irqsave(&ext_mt_spinlock, flags);
-			page = __rmqueue_ext_migratetype_descending(zone, order);
-			spin_unlock_irqrestore(&ext_mt_spinlock, flags);
-
-			if (page)
-				prep_new_page(page, order, alloc_gfp, alloc_flags);
-		}
-		return page;
-	}
-#endif
 
 	/* First allocation attempt */
 	page = get_page_from_freelist(alloc_gfp, order, alloc_flags, &ac);
@@ -6336,6 +5962,7 @@ out:
 
 	trace_mm_page_alloc(page, order, alloc_gfp, ac.migratetype);
 	kmsan_alloc_page(page, order, alloc_gfp);
+	trace_android_vh_alloc_pages_end(order, alloc_gfp, stime);
 
 	return page;
 }
@@ -6699,9 +6326,6 @@ long si_mem_available(void)
 	unsigned long reclaimable;
 	struct zone *zone;
 	int lru;
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	int chp_pool_pages;
-#endif
 
 	for (lru = LRU_BASE; lru < NR_LRU_LISTS; lru++)
 		pages[lru] = global_node_page_state(NR_LRU_BASE + lru);
@@ -6734,12 +6358,6 @@ long si_mem_available(void)
 	available += reclaimable - min(reclaimable / 2, wmark_low);
 	trace_android_vh_si_mem_available_adjust(&available);
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	chp_pool_pages = cont_pte_pool_total_pages();
-	chp_pool_pages -= min(chp_pool_pages / 2, cont_pte_pool_high());
-	available += chp_pool_pages;
-#endif
-
 	if (available < 0)
 		available = 0;
 	return available;
@@ -6748,11 +6366,6 @@ EXPORT_SYMBOL_GPL(si_mem_available);
 
 void si_meminfo(struct sysinfo *val)
 {
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	if (unlikely(handle_chp_ext_cmd(val)))
-		return;
-#endif
-
 	val->totalram = totalram_pages();
 	val->sharedram = global_node_page_state(NR_SHMEM);
 	val->freeram = global_zone_page_state(NR_FREE_PAGES);
@@ -6760,10 +6373,7 @@ void si_meminfo(struct sysinfo *val)
 	val->totalhigh = totalhigh_pages();
 	val->freehigh = nr_free_highpages();
 	val->mem_unit = PAGE_SIZE;
-
-#ifndef CONFIG_CONT_PTE_HUGEPAGE
 	trace_android_vh_si_meminfo_adjust(&val->totalram, &val->freeram);
-#endif
 }
 
 EXPORT_SYMBOL(si_meminfo);
@@ -6937,9 +6547,6 @@ void __show_free_areas(unsigned int filter, nodemask_t *nodemask, int max_zone_i
 			" shmem_pmdmapped: %lukB"
 			" anon_thp: %lukB"
 #endif
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-			" hugepage_pool: %ukB"
-#endif
 			" writeback_tmp:%lukB"
 			" kernel_stack:%lukB"
 #ifdef CONFIG_SHADOW_CALL_STACK
@@ -6965,9 +6572,6 @@ void __show_free_areas(unsigned int filter, nodemask_t *nodemask, int max_zone_i
 			K(node_page_state(pgdat, NR_SHMEM_THPS)),
 			K(node_page_state(pgdat, NR_SHMEM_PMDMAPPED)),
 			K(node_page_state(pgdat, NR_ANON_THPS)),
-#endif
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-			K(cont_pte_pool_total_pages()),
 #endif
 			K(node_page_state(pgdat, NR_WRITEBACK_TEMP)),
 			node_page_state(pgdat, NR_KERNEL_STACK_KB),
@@ -7590,142 +7194,6 @@ void __meminit memmap_init_range(unsigned long size, int nid, unsigned long zone
 	}
 }
 
-#ifdef CONFIG_ZONE_DEVICE
-static void __ref __init_zone_device_page(struct page *page, unsigned long pfn,
-					  unsigned long zone_idx, int nid,
-					  struct dev_pagemap *pgmap)
-{
-
-	__init_single_page(page, pfn, zone_idx, nid);
-
-	/*
-	 * Mark page reserved as it will need to wait for onlining
-	 * phase for it to be fully associated with a zone.
-	 *
-	 * We can use the non-atomic __set_bit operation for setting
-	 * the flag as we are still initializing the pages.
-	 */
-	__SetPageReserved(page);
-
-	/*
-	 * ZONE_DEVICE pages union ->lru with a ->pgmap back pointer
-	 * and zone_device_data.  It is a bug if a ZONE_DEVICE page is
-	 * ever freed or placed on a driver-private list.
-	 */
-	page->pgmap = pgmap;
-	page->zone_device_data = NULL;
-
-	/*
-	 * Mark the block movable so that blocks are reserved for
-	 * movable at startup. This will force kernel allocations
-	 * to reserve their blocks rather than leaking throughout
-	 * the address space during boot when many long-lived
-	 * kernel allocations are made.
-	 *
-	 * Please note that MEMINIT_HOTPLUG path doesn't clear memmap
-	 * because this is done early in section_activate()
-	 */
-	if (pageblock_aligned(pfn)) {
-		set_pageblock_migratetype(page, MIGRATE_MOVABLE);
-		cond_resched();
-	}
-
-	/*
-	 * ZONE_DEVICE pages are released directly to the driver page allocator
-	 * which will set the page count to 1 when allocating the page.
-	 */
-	if (pgmap->type == MEMORY_DEVICE_PRIVATE ||
-	    pgmap->type == MEMORY_DEVICE_COHERENT)
-		set_page_count(page, 0);
-}
-
-/*
- * With compound page geometry and when struct pages are stored in ram most
- * tail pages are reused. Consequently, the amount of unique struct pages to
- * initialize is a lot smaller that the total amount of struct pages being
- * mapped. This is a paired / mild layering violation with explicit knowledge
- * of how the sparse_vmemmap internals handle compound pages in the lack
- * of an altmap. See vmemmap_populate_compound_pages().
- */
-static inline unsigned long compound_nr_pages(struct vmem_altmap *altmap,
-					      unsigned long nr_pages)
-{
-	return is_power_of_2(sizeof(struct page)) &&
-		!altmap ? 2 * (PAGE_SIZE / sizeof(struct page)) : nr_pages;
-}
-
-static void __ref memmap_init_compound(struct page *head,
-				       unsigned long head_pfn,
-				       unsigned long zone_idx, int nid,
-				       struct dev_pagemap *pgmap,
-				       unsigned long nr_pages)
-{
-	unsigned long pfn, end_pfn = head_pfn + nr_pages;
-	unsigned int order = pgmap->vmemmap_shift;
-
-	__SetPageHead(head);
-	for (pfn = head_pfn + 1; pfn < end_pfn; pfn++) {
-		struct page *page = pfn_to_page(pfn);
-
-		__init_zone_device_page(page, pfn, zone_idx, nid, pgmap);
-		prep_compound_tail(head, pfn - head_pfn);
-		set_page_count(page, 0);
-
-		/*
-		 * The first tail page stores compound_mapcount_ptr() and
-		 * compound_order() and the second tail page stores
-		 * compound_pincount_ptr(). Call prep_compound_head() after
-		 * the first and second tail pages have been initialized to
-		 * not have the data overwritten.
-		 */
-		if (pfn == head_pfn + 2)
-			prep_compound_head(head, order);
-	}
-}
-
-void __ref memmap_init_zone_device(struct zone *zone,
-				   unsigned long start_pfn,
-				   unsigned long nr_pages,
-				   struct dev_pagemap *pgmap)
-{
-	unsigned long pfn, end_pfn = start_pfn + nr_pages;
-	struct pglist_data *pgdat = zone->zone_pgdat;
-	struct vmem_altmap *altmap = pgmap_altmap(pgmap);
-	unsigned int pfns_per_compound = pgmap_vmemmap_nr(pgmap);
-	unsigned long zone_idx = zone_idx(zone);
-	unsigned long start = jiffies;
-	int nid = pgdat->node_id;
-
-	if (WARN_ON_ONCE(!pgmap || zone_idx != ZONE_DEVICE))
-		return;
-
-	/*
-	 * The call to memmap_init should have already taken care
-	 * of the pages reserved for the memmap, so we can just jump to
-	 * the end of that region and start processing the device pages.
-	 */
-	if (altmap) {
-		start_pfn = altmap->base_pfn + vmem_altmap_offset(altmap);
-		nr_pages = end_pfn - start_pfn;
-	}
-
-	for (pfn = start_pfn; pfn < end_pfn; pfn += pfns_per_compound) {
-		struct page *page = pfn_to_page(pfn);
-
-		__init_zone_device_page(page, pfn, zone_idx, nid, pgmap);
-
-		if (pfns_per_compound == 1)
-			continue;
-
-		memmap_init_compound(page, pfn, zone_idx, nid, pgmap,
-				     compound_nr_pages(altmap, pfns_per_compound));
-	}
-
-	pr_info("%s initialised %lu pages in %ums\n", __func__,
-		nr_pages, jiffies_to_msecs(jiffies - start));
-}
-
-#endif
 static void __meminit zone_init_free_lists(struct zone *zone)
 {
 	unsigned int order, t;
@@ -7733,15 +7201,6 @@ static void __meminit zone_init_free_lists(struct zone *zone)
 		INIT_LIST_HEAD(&zone->free_area[order].free_list[t]);
 		zone->free_area[order].nr_free = 0;
 	}
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	if (zone_idx(zone) != ZONE_NORMAL)
-		return;
-
-	for_each_ext_migratetype_order(order, t) {
-		INIT_LIST_HEAD(&ext_free_area[order].free_list[t]);
-		ext_free_area[order].nr_free = 0;
-	}
-#endif
 }
 
 /*
@@ -8494,7 +7953,6 @@ static unsigned long __init calc_memmap_size(unsigned long spanned_pages,
 }
 
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
-#ifndef CONFIG_CONT_PTE_HUGEPAGE
 static void pgdat_init_split_queue(struct pglist_data *pgdat)
 {
 	struct deferred_split *ds_queue = &pgdat->deferred_split_queue;
@@ -8503,24 +7961,6 @@ static void pgdat_init_split_queue(struct pglist_data *pgdat)
 	INIT_LIST_HEAD(&ds_queue->split_queue);
 	ds_queue->split_queue_len = 0;
 }
-#endif /* !CONFIG_CONT_PTE_HUGEPAGE */
-#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
-static void pgdat_init_chp_lruvec(struct pglist_data *pgdat)
-{
-	struct deferred_split *ds_queue = &pgdat->deferred_split_queue;
-	struct chp_lruvec *chp_lruvec = NULL;
-	struct lruvec *lruvec = NULL;
-
-	chp_lruvec = NODE_CHP_LRUVEC(pgdat->node_id);
-	lruvec = &chp_lruvec->lruvec;
-
-	lruvec_init(lruvec);
-	set_bit(LRUVEC_FOR_CHP, &lruvec->flags);
-
-	ds_queue->split_queue_len = (unsigned long)chp_lruvec;
-	chp_lruvec->ds = ds_queue;
-}
-#endif /* defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU */
 #else
 static void pgdat_init_split_queue(struct pglist_data *pgdat) {}
 #endif
@@ -8541,17 +7981,7 @@ static void __meminit pgdat_init_internals(struct pglist_data *pgdat)
 	pgdat_resize_init(pgdat);
 	pgdat_kswapd_lock_init(pgdat);
 
-#ifndef CONFIG_CONT_PTE_HUGEPAGE
 	pgdat_init_split_queue(pgdat);
-#else
-#if CONFIG_POOL_ASYNC_RECLAIM
-	init_waitqueue_head(&pool_direct_reclaim_wait[pgdat->node_id]);
-#endif
-
-#if CONFIG_CONT_PTE_HUGEPAGE_LRU
-	pgdat_init_chp_lruvec(pgdat);
-#endif
-#endif /* CONFIG_CONT_PTE_HUGEPAGE */
 	pgdat_init_kcompactd(pgdat);
 
 	init_waitqueue_head(&pgdat->kswapd_wait);
@@ -8584,16 +8014,22 @@ static void __meminit zone_init_internals(struct zone *zone, enum zone_type idx,
  * NOTE: this function is only called during memory hotplug
  */
 #ifdef CONFIG_MEMORY_HOTPLUG
-void __ref free_area_init_core_hotplug(struct pglist_data *pgdat)
+int __ref free_area_init_core_hotplug(struct pglist_data *pgdat)
 {
 	int nid = pgdat->node_id;
 	enum zone_type z;
-	int cpu;
+	int cpu, i;
 
 	pgdat_init_internals(pgdat);
 
-	if (pgdat->per_cpu_nodestats == &boot_nodestats)
-		pgdat->per_cpu_nodestats = alloc_percpu(struct per_cpu_nodestat);
+	if (pgdat->per_cpu_nodestats == &boot_nodestats) {
+		struct per_cpu_nodestat __percpu *p;
+
+		p = alloc_percpu(struct per_cpu_nodestat);
+		if (!p)
+			return -ENOMEM;
+		pgdat->per_cpu_nodestats = p;
+	}
 
 	/*
 	 * Reset the nr_zones, order and highest_zoneidx before reuse.
@@ -8604,15 +8040,25 @@ void __ref free_area_init_core_hotplug(struct pglist_data *pgdat)
 	pgdat->kswapd_order = 0;
 	pgdat->kswapd_highest_zoneidx = 0;
 	pgdat->node_start_pfn = 0;
-	for_each_online_cpu(cpu) {
-		struct per_cpu_nodestat *p;
 
-		p = per_cpu_ptr(pgdat->per_cpu_nodestats, cpu);
+	/*
+	 * Hot-unplug can leave per-cpu vmstat deltas unfolded (folders skip
+	 * offline nodes) - reconcile this at online. Foreign access to counters
+	 * is safe: the node is not online yet and we hold the hotplug lock.
+	 */
+	for_each_possible_cpu(cpu) {
+		struct per_cpu_nodestat *p = per_cpu_ptr(pgdat->per_cpu_nodestats, cpu);
+
+		for (i = 0; i < NR_VM_NODE_STAT_ITEMS; i++)
+			if (p->vm_node_stat_diff[i])
+				node_page_state_add(p->vm_node_stat_diff[i], pgdat, i);
 		memset(p, 0, sizeof(*p));
 	}
 
 	for (z = 0; z < MAX_NR_ZONES; z++)
 		zone_init_internals(&pgdat->node_zones[z], z, nid, 0);
+
+	return 0;
 }
 #endif
 
@@ -9617,7 +9063,6 @@ static void __setup_per_zone_wmarks(void)
 		zone->_watermark[WMARK_LOW]  = min_wmark_pages(zone) + tmp;
 		zone->_watermark[WMARK_HIGH] = low_wmark_pages(zone) + tmp;
 		zone->_watermark[WMARK_PROMO] = high_wmark_pages(zone) + tmp;
-		trace_android_vh_init_adjust_zone_wmark(zone, tmp);
 		trace_mm_setup_per_zone_wmarks(zone);
 
 		spin_unlock_irqrestore(&zone->lock, flags);
@@ -9839,11 +9284,19 @@ int percpu_pagelist_high_fraction_sysctl_handler(struct ctl_table *table,
 	int old_percpu_pagelist_high_fraction;
 	int ret;
 
+	/*
+	 * Avoid using pcp_batch_high_lock for reads as the value is read
+	 * atomically and a race with offlining is harmless.
+	 */
+
+	if (!write)
+		return proc_dointvec_minmax(table, write, buffer, length, ppos);
+
 	mutex_lock(&pcp_batch_high_lock);
 	old_percpu_pagelist_high_fraction = percpu_pagelist_high_fraction;
 
 	ret = proc_dointvec_minmax(table, write, buffer, length, ppos);
-	if (!write || ret < 0)
+	if (ret < 0)
 		goto out;
 
 	/* Sanity checking to avoid pcp imbalance */
@@ -9997,7 +9450,7 @@ void *__init alloc_large_system_hash(const char *tablename,
 		panic("Failed to allocate %s hash table\n", tablename);
 
 	pr_info("%s hash table entries: %ld (order: %d, %lu bytes, %s)\n",
-		tablename, 1UL << log2qty, ilog2(size) - PAGE_SHIFT, size,
+		tablename, 1UL << log2qty, get_order(size), size,
 		virt ? (huge ? "vmalloc hugepage" : "vmalloc") : "linear");
 
 	if (_hash_shift)
@@ -10378,17 +9831,6 @@ void free_contig_range(unsigned long pfn, unsigned long nr_pages)
 {
 	unsigned long count = 0;
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	if (nr_pages == HPAGE_CONT_PTE_NR) {
-		struct page *page = pfn_to_page(pfn);
-
-		if (within_cont_pte_cma(pfn) && ContPteHugePageHead(page)) {
-			__free_pages_ok(page, compound_order(page), FPI_NONE);
-			return;
-		}
-	}
-#endif
-
 	for (; nr_pages--; pfn++) {
 		struct page *page = pfn_to_page(pfn);
 
@@ -10535,17 +9977,8 @@ static void break_down_buddy_pages(struct zone *zone, struct page *page,
 			continue;
 
 		if (current_buddy != target) {
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-			if (is_migrate_ext(migratetype))
-				spin_lock(&ext_mt_spinlock);
-#endif
 			add_to_free_list(current_buddy, zone, high, migratetype);
 			set_buddy_order(current_buddy, high);
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-			if (is_migrate_ext(migratetype)) {
-				spin_unlock(&ext_mt_spinlock);
-#endif
-			page = next_page;
 		}
 	}
 }
@@ -10571,23 +10004,11 @@ bool take_page_off_buddy(struct page *page)
 			int migratetype = get_pfnblock_migratetype(page_head,
 								   pfn_head);
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-			if (is_migrate_ext(migratetype)) {
-				spin_lock(&ext_mt_spinlock);
-				del_page_from_ext_free_list(page_head, zone, order);
-				spin_unlock(&ext_mt_spinlock);
-			} else
-#endif
 			del_page_from_free_list(page_head, zone, page_order);
 			break_down_buddy_pages(zone, page_head, page, 0,
 						page_order, migratetype);
 			SetPageHWPoisonTakenOff(page);
-
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-			if (!is_migrate_isolate(migratetype) && !is_migrate_ext(migratetype))
-#else
 			if (!is_migrate_isolate(migratetype))
-#endif
 				__mod_zone_freepage_state(zone, -1, migratetype);
 			ret = true;
 			break;

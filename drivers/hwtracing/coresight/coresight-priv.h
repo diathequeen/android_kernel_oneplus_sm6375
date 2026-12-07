@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Copyright (c) 2011-2012, 2021 The Linux Foundation. All rights reserved.
- * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) 2011-2012, The Linux Foundation. All rights reserved.
  */
 
 #ifndef _CORESIGHT_PRIV_H
@@ -9,6 +8,7 @@
 
 #include <linux/amba/bus.h>
 #include <linux/bitops.h>
+#include <linux/bitfield.h>
 #include <linux/io.h>
 #include <linux/coresight.h>
 #include <linux/pm_runtime.h>
@@ -33,6 +33,7 @@
  * Coresight device CLAIM protocol.
  * See PSCI - ARM DEN 0022D, Section: 6.8.1 Debug and Trace save and restore.
  */
+#define CORESIGHT_CLAIM_MASK		GENMASK(1, 0)
 #define CORESIGHT_CLAIM_SELF_HOSTED	BIT(1)
 
 #define TIMEOUT_US		100
@@ -87,7 +88,6 @@ enum cs_mode {
 	CS_MODE_DISABLED,
 	CS_MODE_SYSFS,
 	CS_MODE_PERF,
-	CS_MODE_SEC,
 };
 
 /**
@@ -170,24 +170,6 @@ struct cti_assoc_op {
 
 extern void coresight_set_cti_ops(const struct cti_assoc_op *cti_op);
 extern void coresight_remove_cti_ops(void);
-
-struct csr_set_atid_op {
-	int (*set_atid)(struct coresight_device *csdev, u32 atid_offset,
-				u32 atid, bool enable);
-};
-
-extern void coresight_set_csr_ops(const struct csr_set_atid_op *csr_op);
-extern void coresight_remove_csr_ops(void);
-
-int of_coresight_get_atid(struct coresight_device *src_dev, u32 *atid, int atid_num);
-int of_coresight_get_atid_number(struct coresight_device *csdev);
-bool of_coresight_secure_node(struct coresight_device *csdev);
-int of_coresight_get_csr_atid_offset(struct coresight_device *csdev,
-				u32 *atid_offset);
-
-extern int remote_etm_reenable(uint32_t inst_id);
-extern int remote_etm_etr_assign(uint32_t inst_id, unsigned int subsys_id,
-		unsigned int etr_id, phys_addr_t buffer_base, size_t buff_size);
 
 /*
  * Macros and inline functions to handle CoreSight UCI data and driver

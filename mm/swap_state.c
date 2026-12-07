@@ -22,6 +22,7 @@
 #include <linux/swap_slots.h>
 #include <linux/huge_mm.h>
 #include <linux/shmem_fs.h>
+#include <trace/hooks/mm.h>
 #include "internal.h"
 #include "swap.h"
 
@@ -417,11 +418,13 @@ struct page *__read_swap_cache_async(swp_entry_t entry, gfp_t gfp_mask,
 	struct swap_info_struct *si;
 	struct folio *folio;
 	void *shadow = NULL;
+	size_t count = 0;
 
 	*new_page_allocated = false;
 
 	for (;;) {
 		int err;
+		bool skip = false;
 		/*
 		 * First check the swap cache.  Since this is normally
 		 * called after swap_cache_get_folio() failed, re-calling
@@ -474,6 +477,10 @@ struct page *__read_swap_cache_async(swp_entry_t entry, gfp_t gfp_mask,
 		 * __read_swap_cache_async(), which has set SWAP_HAS_CACHE
 		 * in swap_map, but not yet added its page to swap cache.
 		 */
+		trace_android_rvh_read_swap_cache_async_timeout(&count, &skip);
+		if (skip)
+			continue;
+
 		schedule_timeout_uninterruptible(1);
 	}
 
@@ -576,11 +583,7 @@ static unsigned long swapin_nr_pages(unsigned long offset)
 	unsigned int hits, pages, max_pages;
 	static atomic_t last_readahead_pages;
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	max_pages = 1;
-#else
 	max_pages = 1 << READ_ONCE(page_cluster);
-#endif
 	if (max_pages <= 1)
 		return 1;
 
@@ -727,17 +730,8 @@ static void swap_ra_info(struct vm_fault *vmf,
 	pte_t *tpte;
 #endif
 
-	/*
-	 * readahead on zram1 will lead to swap leak as swapout only
-	 * calls swap_alloc_cluster which doesn't reclaim readahead
-	 * swapcache
-	 */
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	max_win = 1;
-#else
 	max_win = 1 << min_t(unsigned int, READ_ONCE(page_cluster),
 			     SWAP_RA_ORDER_CEILING);
-#endif
 	if (max_win == 1) {
 		ra_info->win = 1;
 		return;

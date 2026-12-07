@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Copyright (c) 2018-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2023, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/clk-provider.h>
@@ -53,7 +52,6 @@ struct clk_rpmh {
 	struct clk_hw hw;
 	const char *res_name;
 	u8 div;
-	bool optional;
 	u32 res_addr;
 	u32 res_on_val;
 	u32 state;
@@ -73,14 +71,13 @@ struct clk_rpmh_desc {
 static DEFINE_MUTEX(rpmh_clk_lock);
 
 #define __DEFINE_CLK_RPMH(_platform, _name, _name_active, _res_name,	\
-			  _res_en_offset, _res_on, _div, _optional)	\
+			  _res_en_offset, _res_on, _div)		\
 	static struct clk_rpmh _platform##_##_name_active;		\
 	static struct clk_rpmh _platform##_##_name = {			\
 		.res_name = _res_name,					\
 		.res_addr = _res_en_offset,				\
 		.res_on_val = _res_on,					\
 		.div = _div,						\
-		.optional = _optional,					\
 		.peer = &_platform##_##_name_active,			\
 		.valid_state_mask = (BIT(RPMH_WAKE_ONLY_STATE) |	\
 				      BIT(RPMH_ACTIVE_ONLY_STATE) |	\
@@ -100,7 +97,6 @@ static DEFINE_MUTEX(rpmh_clk_lock);
 		.res_addr = _res_en_offset,				\
 		.res_on_val = _res_on,					\
 		.div = _div,						\
-		.optional = _optional,					\
 		.peer = &_platform##_##_name,				\
 		.valid_state_mask = (BIT(RPMH_WAKE_ONLY_STATE) |	\
 					BIT(RPMH_ACTIVE_ONLY_STATE)),	\
@@ -115,52 +111,15 @@ static DEFINE_MUTEX(rpmh_clk_lock);
 		},							\
 	}
 
-#define DEFINE_CLK_RPMH_FIXED(_platform, _name, _name_active,	\
-				  _parent_name, _name_active_parent,	\
-				  _div)					\
-	static struct clk_fixed_factor _platform##_##_name = {		\
-		.mult = 1,						\
-		.div = _div,						\
-		.hw.init = &(struct clk_init_data){			\
-			.ops = &clk_fixed_factor_ops,			\
-			.name = #_name,					\
-			.parent_data =  &(const struct clk_parent_data){ \
-					.fw_name = #_parent_name,	\
-					.name = #_parent_name,		\
-			},						\
-			.num_parents = 1,				\
-		},							\
-	};								\
-	static struct clk_fixed_factor _platform##_##_name_active = {	\
-		.mult = 1,						\
-		.div = _div,						\
-		.hw.init = &(struct clk_init_data){			\
-			.ops = &clk_fixed_factor_ops,			\
-			.name = #_name_active,				\
-			.parent_data =  &(const struct clk_parent_data){ \
-					.fw_name = #_name_active_parent,\
-					.name = #_name_active_parent,	\
-			},						\
-			.num_parents = 1,				\
-		},							\
-	}
-
 #define DEFINE_CLK_RPMH_ARC(_platform, _name, _name_active, _res_name,	\
 			    _res_on, _div)				\
 	__DEFINE_CLK_RPMH(_platform, _name, _name_active, _res_name,	\
-			  CLK_RPMH_ARC_EN_OFFSET, _res_on, _div, false)
+			  CLK_RPMH_ARC_EN_OFFSET, _res_on, _div)
 
 #define DEFINE_CLK_RPMH_VRM(_platform, _name, _name_active, _res_name,	\
 				_div)					\
 	__DEFINE_CLK_RPMH(_platform, _name, _name_active, _res_name,	\
-			  CLK_RPMH_VRM_EN_OFFSET, 1, _div, false)
-
-#define DEFINE_CLK_RPMH_VRM_OPT(_platform, _name, _name_active,		\
-			_res_name, _div)				\
-	__DEFINE_CLK_RPMH(_platform, _name, _name_active, _res_name,	\
-			  CLK_RPMH_VRM_EN_OFFSET, 1, _div, true)
-
-
+			  CLK_RPMH_VRM_EN_OFFSET, 1, _div)
 
 #define DEFINE_CLK_RPMH_BCM(_platform, _name, _res_name)		\
 	static struct clk_rpmh _platform##_##_name = {			\
@@ -687,22 +646,6 @@ static const struct clk_rpmh_desc clk_rpmh_sdx65 = {
 	.num_clks = ARRAY_SIZE(sdx65_rpmh_clocks),
 };
 
-static struct clk_hw *lemans_rpmh_clocks[] = {
-	[RPMH_CXO_CLK]		= &sdm845_bi_tcxo.hw,
-	[RPMH_CXO_CLK_A]	= &sdm845_bi_tcxo_ao.hw,
-	[RPMH_LN_BB_CLK1]	= &sm8250_ln_bb_clk1.hw,
-	[RPMH_LN_BB_CLK2]	= &sdm845_ln_bb_clk2.hw,
-	[RPMH_LN_BB_CLK2_A]	= &sdm845_ln_bb_clk2_ao.hw,
-	[RPMH_IPA_CLK]		= &sdm845_ipa.hw,
-	[RPMH_PKA_CLK]		= &sm8350_pka.hw,
-	[RPMH_HWKM_CLK]		= &sm8350_hwkm.hw,
-};
-
-static const struct clk_rpmh_desc clk_rpmh_lemans = {
-	.clks = lemans_rpmh_clocks,
-	.num_clks = ARRAY_SIZE(lemans_rpmh_clocks),
-};
-
 static struct clk_hw *of_clk_rpmh_hw_get(struct of_phandle_args *clkspec,
 					 void *data)
 {
@@ -714,130 +657,8 @@ static struct clk_hw *of_clk_rpmh_hw_get(struct of_phandle_args *clkspec,
 		return ERR_PTR(-EINVAL);
 	}
 
-	if (!rpmh->clks[idx])
-		return ERR_PTR(-ENOENT);
-
 	return rpmh->clks[idx];
 }
-
-DEFINE_CLK_RPMH_ARC(kalama, xo_pad, xo_pad_ao, "xo.lvl", 0x03, 2);
-DEFINE_CLK_RPMH_FIXED(kalama, bi_tcxo, bi_tcxo_ao, xo_pad, xo_pad_ao, 2);
-DEFINE_CLK_RPMH_VRM_OPT(kalama, rf_clk1, rf_clk1_ao, "clka1", 1);
-DEFINE_CLK_RPMH_VRM_OPT(kalama, rf_clk2, rf_clk2_ao, "clka2", 1);
-DEFINE_CLK_RPMH_VRM_OPT(kalama, rf_clk3, rf_clk3_ao, "clka3", 1);
-DEFINE_CLK_RPMH_VRM_OPT(kalama, rf_clk4, rf_clk4_ao, "clka4", 1);
-DEFINE_CLK_RPMH_VRM_OPT(kalama, rf_clk5, rf_clk5_ao, "clka5", 2);
-DEFINE_CLK_RPMH_VRM_OPT(kalama, ln_bb_clk1, ln_bb_clk1_ao, "clka6", 2);
-DEFINE_CLK_RPMH_VRM_OPT(kalama, ln_bb_clk2, ln_bb_clk2_ao, "clka7", 2);
-DEFINE_CLK_RPMH_VRM_OPT(kalama, ln_bb_clk3, ln_bb_clk3_ao, "clka8", 2);
-
-static struct clk_hw *kalama_rpmh_clocks[] = {
-	[RPMH_CXO_PAD_CLK]      = &kalama_xo_pad.hw,
-	[RPMH_CXO_PAD_CLK_A]    = &kalama_xo_pad_ao.hw,
-	[RPMH_CXO_CLK]          = &kalama_bi_tcxo.hw,
-	[RPMH_CXO_CLK_A]        = &kalama_bi_tcxo_ao.hw,
-	[RPMH_LN_BB_CLK1]	= &kalama_ln_bb_clk1.hw,
-	[RPMH_LN_BB_CLK1_A]	= &kalama_ln_bb_clk1_ao.hw,
-	[RPMH_LN_BB_CLK2]	= &kalama_ln_bb_clk2.hw,
-	[RPMH_LN_BB_CLK2_A]	= &kalama_ln_bb_clk2_ao.hw,
-	[RPMH_LN_BB_CLK3]	= &kalama_ln_bb_clk3.hw,
-	[RPMH_LN_BB_CLK3_A]	= &kalama_ln_bb_clk3_ao.hw,
-	[RPMH_RF_CLK1]		= &kalama_rf_clk1.hw,
-	[RPMH_RF_CLK1_A]	= &kalama_rf_clk1_ao.hw,
-	[RPMH_RF_CLK2]		= &kalama_rf_clk2.hw,
-	[RPMH_RF_CLK2_A]	= &kalama_rf_clk2_ao.hw,
-	[RPMH_RF_CLK3]		= &kalama_rf_clk3.hw,
-	[RPMH_RF_CLK3_A]	= &kalama_rf_clk3_ao.hw,
-	[RPMH_RF_CLK4]		= &kalama_rf_clk4.hw,
-	[RPMH_RF_CLK4_A]	= &kalama_rf_clk4_ao.hw,
-	[RPMH_RF_CLK5]		= &kalama_rf_clk5.hw,
-	[RPMH_RF_CLK5_A]	= &kalama_rf_clk5_ao.hw,
-	[RPMH_IPA_CLK]		= &sdm845_ipa.hw,
-};
-
-static const struct clk_rpmh_desc clk_rpmh_kalama = {
-	.clks = kalama_rpmh_clocks,
-	.num_clks = ARRAY_SIZE(kalama_rpmh_clocks),
-};
-
-DEFINE_CLK_RPMH_ARC(pineapple, xo_pad, xo_pad_ao, "xo.lvl", 0x03, 2);
-DEFINE_CLK_RPMH_FIXED(pineapple, bi_tcxo, bi_tcxo_ao, xo_pad, xo_pad_ao, 2);
-DEFINE_CLK_RPMH_VRM_OPT(pineapple, rf_clk1, rf_clk1_ao, "clka1", 1);
-DEFINE_CLK_RPMH_VRM_OPT(pineapple, rf_clk2, rf_clk2_ao, "clka2", 1);
-DEFINE_CLK_RPMH_VRM_OPT(pineapple, rf_clk3, rf_clk3_ao, "clka3", 2);
-DEFINE_CLK_RPMH_VRM_OPT(pineapple, rf_clk4, rf_clk4_ao, "clka4", 2);
-DEFINE_CLK_RPMH_VRM_OPT(pineapple, rf_clk5, rf_clk5_ao, "clka5", 2);
-DEFINE_CLK_RPMH_VRM_OPT(pineapple, ln_bb_clk1, ln_bb_clk1_ao, "clka6", 2);
-DEFINE_CLK_RPMH_VRM_OPT(pineapple, ln_bb_clk2, ln_bb_clk2_ao, "clka7", 2);
-DEFINE_CLK_RPMH_VRM_OPT(pineapple, ln_bb_clk3, ln_bb_clk3_ao, "clka8", 2);
-
-static struct clk_hw *pineapple_rpmh_clocks[] = {
-	[RPMH_CXO_PAD_CLK]      = &pineapple_xo_pad.hw,
-	[RPMH_CXO_PAD_CLK_A]    = &pineapple_xo_pad_ao.hw,
-	[RPMH_CXO_CLK]          = &pineapple_bi_tcxo.hw,
-	[RPMH_CXO_CLK_A]        = &pineapple_bi_tcxo_ao.hw,
-	[RPMH_LN_BB_CLK1]	= &pineapple_ln_bb_clk1.hw,
-	[RPMH_LN_BB_CLK1_A]	= &pineapple_ln_bb_clk1_ao.hw,
-	[RPMH_LN_BB_CLK2]	= &pineapple_ln_bb_clk2.hw,
-	[RPMH_LN_BB_CLK2_A]	= &pineapple_ln_bb_clk2_ao.hw,
-	[RPMH_LN_BB_CLK3]	= &pineapple_ln_bb_clk3.hw,
-	[RPMH_LN_BB_CLK3_A]	= &pineapple_ln_bb_clk3_ao.hw,
-	[RPMH_RF_CLK1]		= &pineapple_rf_clk1.hw,
-	[RPMH_RF_CLK1_A]	= &pineapple_rf_clk1_ao.hw,
-	[RPMH_RF_CLK2]		= &pineapple_rf_clk2.hw,
-	[RPMH_RF_CLK2_A]	= &pineapple_rf_clk2_ao.hw,
-	[RPMH_RF_CLK3]		= &pineapple_rf_clk3.hw,
-	[RPMH_RF_CLK3_A]	= &pineapple_rf_clk3_ao.hw,
-	[RPMH_RF_CLK4]		= &pineapple_rf_clk4.hw,
-	[RPMH_RF_CLK4_A]	= &pineapple_rf_clk4_ao.hw,
-	[RPMH_RF_CLK5]		= &pineapple_rf_clk5.hw,
-	[RPMH_RF_CLK5_A]	= &pineapple_rf_clk5_ao.hw,
-	[RPMH_IPA_CLK]		= &sdm845_ipa.hw,
-};
-
-static const struct clk_rpmh_desc clk_rpmh_pineapple = {
-	.clks = pineapple_rpmh_clocks,
-	.num_clks = ARRAY_SIZE(pineapple_rpmh_clocks),
-};
-
-static struct clk_hw *sm6150_rpmh_clocks[] = {
-	[RPMH_CXO_CLK]		= &sdm845_bi_tcxo.hw,
-	[RPMH_CXO_CLK_A]	= &sdm845_bi_tcxo_ao.hw,
-	[RPMH_LN_BB_CLK2]	= &sdm845_ln_bb_clk2.hw,
-	[RPMH_LN_BB_CLK2_A]	= &sdm845_ln_bb_clk2_ao.hw,
-	[RPMH_LN_BB_CLK3]	= &sdm845_ln_bb_clk3.hw,
-	[RPMH_LN_BB_CLK3_A]	= &sdm845_ln_bb_clk3_ao.hw,
-	[RPMH_RF_CLK1]		= &sdm845_rf_clk1.hw,
-	[RPMH_RF_CLK1_A]	= &sdm845_rf_clk1_ao.hw,
-	[RPMH_RF_CLK2]		= &sdm845_rf_clk2.hw,
-	[RPMH_RF_CLK2_A]	= &sdm845_rf_clk2_ao.hw,
-};
-
-static const struct clk_rpmh_desc clk_rpmh_sm6150 = {
-	.clks = sm6150_rpmh_clocks,
-	.num_clks = ARRAY_SIZE(sm6150_rpmh_clocks),
-};
-
-static struct clk_hw *cliffs_rpmh_clocks[] = {
-	[RPMH_CXO_PAD_CLK]	= &pineapple_xo_pad.hw,
-	[RPMH_CXO_PAD_CLK_A]	= &pineapple_xo_pad_ao.hw,
-	[RPMH_CXO_CLK]		= &pineapple_bi_tcxo.hw,
-	[RPMH_CXO_CLK_A]	= &pineapple_bi_tcxo_ao.hw,
-	[RPMH_LN_BB_CLK2]	= &pineapple_ln_bb_clk2.hw,
-	[RPMH_LN_BB_CLK2_A]	= &pineapple_ln_bb_clk2_ao.hw,
-	[RPMH_LN_BB_CLK3]	= &pineapple_ln_bb_clk3.hw,
-	[RPMH_LN_BB_CLK3_A]	= &pineapple_ln_bb_clk3_ao.hw,
-	[RPMH_RF_CLK1]		= &pineapple_rf_clk1.hw,
-	[RPMH_RF_CLK1_A]	= &pineapple_rf_clk1_ao.hw,
-	[RPMH_RF_CLK2]		= &pineapple_rf_clk2.hw,
-	[RPMH_RF_CLK2_A]	= &pineapple_rf_clk2_ao.hw,
-	[RPMH_IPA_CLK]		= &sdm845_ipa.hw,
-};
-
-static const struct clk_rpmh_desc clk_rpmh_cliffs = {
-	.clks = cliffs_rpmh_clocks,
-	.num_clks = ARRAY_SIZE(cliffs_rpmh_clocks),
-};
 
 static int clk_rpmh_probe(struct platform_device *pdev)
 {
@@ -863,35 +684,29 @@ static int clk_rpmh_probe(struct platform_device *pdev)
 
 		name = hw_clks[i]->init->name;
 
-		if (hw_clks[i]->init->ops != &clk_fixed_factor_ops) {
-			rpmh_clk = to_clk_rpmh(hw_clks[i]);
-			res_addr = cmd_db_read_addr(rpmh_clk->res_name);
-			if (!res_addr) {
-				hw_clks[i] = NULL;
-
-				if (rpmh_clk->optional)
-					continue;
-
-				WARN(1, "clk-rpmh: Missing RPMh resource address for %s\n",
-				     rpmh_clk->res_name);
-				return -ENODEV;
-			}
-
-			data = cmd_db_read_aux_data(rpmh_clk->res_name, &aux_data_len);
-			if (IS_ERR(data)) {
-				ret = PTR_ERR(data);
-				WARN(1, "clk-rpmh: error reading RPMh aux data for %s (%d)\n",
-				     rpmh_clk->res_name, ret);
-				return ret;
-			}
-
-			/* Convert unit from Khz to Hz */
-			if (aux_data_len == sizeof(*data))
-				rpmh_clk->unit = le32_to_cpu(data->unit) * 1000ULL;
-
-			rpmh_clk->res_addr += res_addr;
-			rpmh_clk->dev = &pdev->dev;
+		rpmh_clk = to_clk_rpmh(hw_clks[i]);
+		res_addr = cmd_db_read_addr(rpmh_clk->res_name);
+		if (!res_addr) {
+			dev_err(&pdev->dev, "missing RPMh resource address for %s\n",
+				rpmh_clk->res_name);
+			return -ENODEV;
 		}
+
+		data = cmd_db_read_aux_data(rpmh_clk->res_name, &aux_data_len);
+		if (IS_ERR(data)) {
+			ret = PTR_ERR(data);
+			dev_err(&pdev->dev,
+				"error reading RPMh aux data for %s (%d)\n",
+				rpmh_clk->res_name, ret);
+			return ret;
+		}
+
+		/* Convert unit from Khz to Hz */
+		if (aux_data_len == sizeof(*data))
+			rpmh_clk->unit = le32_to_cpu(data->unit) * 1000ULL;
+
+		rpmh_clk->res_addr += res_addr;
+		rpmh_clk->dev = &pdev->dev;
 
 		ret = devm_clk_hw_register(&pdev->dev, hw_clks[i]);
 		if (ret) {
@@ -927,11 +742,6 @@ static const struct of_device_id clk_rpmh_match_table[] = {
 	{ .compatible = "qcom,sm8350-rpmh-clk", .data = &clk_rpmh_sm8350},
 	{ .compatible = "qcom,sm8450-rpmh-clk", .data = &clk_rpmh_sm8450},
 	{ .compatible = "qcom,sc7280-rpmh-clk", .data = &clk_rpmh_sc7280},
-	{ .compatible = "qcom,kalama-rpmh-clk", .data = &clk_rpmh_kalama},
-	{ .compatible = "qcom,pineapple-rpmh-clk", .data = &clk_rpmh_pineapple},
-	{ .compatible = "qcom,sm6150-rpmh-clk", .data = &clk_rpmh_sm6150},
-	{ .compatible = "qcom,lemans-rpmh-clk", .data = &clk_rpmh_lemans},
-	{ .compatible = "qcom,cliffs-rpmh-clk", .data = &clk_rpmh_cliffs},
 	{ }
 };
 MODULE_DEVICE_TABLE(of, clk_rpmh_match_table);

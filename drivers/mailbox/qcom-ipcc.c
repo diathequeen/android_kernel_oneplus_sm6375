@@ -10,8 +10,7 @@
 #include <linux/mailbox_controller.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
-#include <linux/ipc_logging.h>
-
+#include <linux/spinlock.h>
 
 #include <dt-bindings/mailbox/qcom-ipcc.h>
 
@@ -60,13 +59,6 @@ struct qcom_ipcc {
 	int irq;
 };
 
-#define IPC_LOG_PAGE_CNT		1
-
-static void *ipcc_ipclog;
-
-#define IPCC_INFO(ctx, x, ...)                 \
-	ipc_log_string(ctx, x, ##__VA_ARGS__)
-
 static inline struct qcom_ipcc *to_qcom_ipcc(struct mbox_controller *mbox)
 {
 	return container_of(mbox, struct qcom_ipcc, mbox);
@@ -87,16 +79,9 @@ static irqreturn_t qcom_ipcc_irq_fn(int irq, void *data)
 	for (;;) {
 		hwirq = readl(ipcc->base + IPCC_REG_RECV_ID);
 		if (hwirq == IPCC_NO_PENDING_IRQ)
-		{
-			IPCC_INFO(ipcc_ipclog, "hwirq is be triggered by rece_id is NULL\n");
 			break;
-		}
+
 		virq = irq_find_mapping(ipcc->irq_domain, hwirq);
-		if ( FIELD_GET(IPCC_CLIENT_ID_MASK, hwirq)==0 && FIELD_GET(IPCC_SIGNAL_ID_MASK, hwirq)==0)
-		{
-			IPCC_INFO(ipcc_ipclog, "%s :irq for client_id :%u; signal_id:%u; virq: %d\n",__func__,
-				FIELD_GET(IPCC_CLIENT_ID_MASK, hwirq), FIELD_GET(IPCC_SIGNAL_ID_MASK, hwirq), virq);
-		}
 		writel(hwirq, ipcc->base + IPCC_REG_RECV_SIGNAL_CLEAR);
 		generic_handle_irq(virq);
 	}
@@ -108,11 +93,7 @@ static void qcom_ipcc_mask_irq(struct irq_data *irqd)
 {
 	struct qcom_ipcc *ipcc = irq_data_get_irq_chip_data(irqd);
 	irq_hw_number_t hwirq = irqd_to_hwirq(irqd);
-	if ( FIELD_GET(IPCC_CLIENT_ID_MASK, hwirq)==0 && FIELD_GET(IPCC_SIGNAL_ID_MASK, hwirq)==0)
-	{
-		IPCC_INFO(ipcc_ipclog, "%s :mask irq for client_id :%u; signal_id:%u; \n",__func__,
-			FIELD_GET(IPCC_CLIENT_ID_MASK, hwirq), FIELD_GET(IPCC_SIGNAL_ID_MASK, hwirq));
-	}
+
 	writel(hwirq, ipcc->base + IPCC_REG_RECV_SIGNAL_DISABLE);
 }
 
@@ -120,11 +101,6 @@ static void qcom_ipcc_unmask_irq(struct irq_data *irqd)
 {
 	struct qcom_ipcc *ipcc = irq_data_get_irq_chip_data(irqd);
 	irq_hw_number_t hwirq = irqd_to_hwirq(irqd);
-	if ( FIELD_GET(IPCC_CLIENT_ID_MASK, hwirq)==0 && FIELD_GET(IPCC_SIGNAL_ID_MASK, hwirq)==0)
-	{
-		IPCC_INFO(ipcc_ipclog, "%s :unmask irq for client_id :%u; signal_id:%u; \n",__func__,
-			FIELD_GET(IPCC_CLIENT_ID_MASK, hwirq), FIELD_GET(IPCC_SIGNAL_ID_MASK, hwirq));
-	}
 
 	writel(hwirq, ipcc->base + IPCC_REG_RECV_SIGNAL_ENABLE);
 }
@@ -174,6 +150,9 @@ static int qcom_ipcc_mbox_send_data(struct mbox_chan *chan, void *data)
 	struct qcom_ipcc_chan_info *mchan = chan->con_priv;
 	u32 hwirq;
 
+	if (!mchan)
+		return -EINVAL;
+
 	hwirq = qcom_ipcc_get_hwirq(mchan->client_id, mchan->signal_id);
 	writel(hwirq, ipcc->base + IPCC_REG_SEND_ID);
 
@@ -182,6 +161,8 @@ static int qcom_ipcc_mbox_send_data(struct mbox_chan *chan, void *data)
 
 static void qcom_ipcc_mbox_shutdown(struct mbox_chan *chan)
 {
+	guard(spinlock_irqsave)(&chan->lock);
+
 	chan->con_priv = NULL;
 }
 
@@ -190,7 +171,7 @@ static struct mbox_chan *qcom_ipcc_mbox_xlate(struct mbox_controller *mbox,
 {
 	struct qcom_ipcc *ipcc = to_qcom_ipcc(mbox);
 	struct qcom_ipcc_chan_info *mchan;
-	struct mbox_chan *chan;
+	struct mbox_chan *chan, *free_chan = NULL;
 	struct device *dev;
 	int chan_id;
 
@@ -203,15 +184,20 @@ static struct mbox_chan *qcom_ipcc_mbox_xlate(struct mbox_controller *mbox,
 		chan = &ipcc->chans[chan_id];
 		mchan = chan->con_priv;
 
-		if (!mchan)
-			break;
-		else if (mchan->client_id == ph->args[0] &&
-				mchan->signal_id == ph->args[1])
+		if (!mchan) {
+			/* Keep scanning past holes to reject duplicate channel requests. */
+			if (!free_chan)
+				free_chan = chan;
+		} else if (mchan->client_id == ph->args[0] &&
+				mchan->signal_id == ph->args[1]) {
 			return ERR_PTR(-EBUSY);
+		}
 	}
 
-	if (chan_id >= mbox->num_chans)
+	if (!free_chan)
 		return ERR_PTR(-EBUSY);
+
+	chan = free_chan;
 
 	mchan = devm_kzalloc(dev, sizeof(*mchan), GFP_KERNEL);
 	if (!mchan)
@@ -339,7 +325,7 @@ static int qcom_ipcc_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, ipcc);
-	ipcc_ipclog = ipc_log_context_create(IPC_LOG_PAGE_CNT, "ipcc", 0x10000);
+
 	return 0;
 
 err_req_irq:
@@ -355,7 +341,6 @@ static int qcom_ipcc_remove(struct platform_device *pdev)
 {
 	struct qcom_ipcc *ipcc = platform_get_drvdata(pdev);
 
-	disable_irq_wake(ipcc->irq);
 	irq_domain_remove(ipcc->irq_domain);
 
 	return 0;

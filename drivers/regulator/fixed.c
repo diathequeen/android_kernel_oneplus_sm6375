@@ -20,6 +20,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_opp.h>
+#include <linux/reboot.h>
 #include <linux/regulator/driver.h>
 #include <linux/regulator/fixed.h>
 #include <linux/gpio/consumer.h>
@@ -27,13 +28,12 @@
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/regulator/of_regulator.h>
-#ifdef QTI_FIXED_REGULATOR
-#include <linux/regulator/debug-regulator.h>
-#include <linux/regulator/proxy-consumer.h>
-#endif
 #include <linux/regulator/machine.h>
 #include <linux/clk.h>
+#include <linux/string.h>
 
+/* Default time in millisecond to wait for emergency shutdown */
+#define FV_DEF_EMERG_SHUTDWN_TMO	10
 
 struct fixed_voltage_data {
 	struct regulator_desc desc;
@@ -110,6 +110,49 @@ static int reg_is_enabled(struct regulator_dev *rdev)
 	return priv->enable_counter > 0;
 }
 
+static irqreturn_t reg_fixed_under_voltage_irq_handler(int irq, void *data)
+{
+	struct fixed_voltage_data *priv = data;
+	struct regulator_dev *rdev = priv->dev;
+
+	regulator_notifier_call_chain(rdev, REGULATOR_EVENT_UNDER_VOLTAGE,
+				      NULL);
+
+	return IRQ_HANDLED;
+}
+
+/**
+ * reg_fixed_get_irqs - Get and register the optional IRQ for fixed voltage
+ *                      regulator.
+ * @dev: Pointer to the device structure.
+ * @priv: Pointer to fixed_voltage_data structure containing private data.
+ *
+ * This function tries to get the IRQ from the device firmware node.
+ * If it's an optional IRQ and not found, it returns 0.
+ * Otherwise, it attempts to request the threaded IRQ.
+ *
+ * Return: 0 on success, or a negative error number on failure.
+ */
+static int reg_fixed_get_irqs(struct device *dev,
+			      struct fixed_voltage_data *priv)
+{
+	int ret;
+
+	ret = fwnode_irq_get(dev_fwnode(dev), 0);
+	/* This is optional IRQ. If not found we will get -EINVAL */
+	if (ret == -EINVAL)
+		return 0;
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "Failed to get IRQ\n");
+
+	ret = devm_request_threaded_irq(dev, ret, NULL,
+					reg_fixed_under_voltage_irq_handler,
+					IRQF_ONESHOT, "under-voltage", priv);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to request IRQ\n");
+
+	return 0;
+}
 
 /**
  * of_get_fixed_voltage_config - extract fixed_voltage_config structure info
@@ -176,24 +219,6 @@ static const struct regulator_ops fixed_voltage_domain_ops = {
 	.is_enabled = reg_is_enabled,
 };
 
-#ifdef QTI_FIXED_REGULATOR
-static void qti_reg_fixed_voltage_init(struct device *dev,
-				       struct regulator_dev *rdev)
-{
-	int ret;
-
-	ret = devm_regulator_proxy_consumer_register(dev, dev->of_node);
-	if (ret)
-		dev_err(dev, "failed to register proxy consumer, ret=%d\n",
-			ret);
-
-	ret = devm_regulator_debug_register(dev, rdev);
-	if (ret)
-		dev_err(dev, "failed to register debug regulator, ret=%d\n",
-			ret);
-}
-#endif
-
 static int reg_fixed_voltage_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -203,6 +228,9 @@ static int reg_fixed_voltage_probe(struct platform_device *pdev)
 	struct regulator_config cfg = { };
 	enum gpiod_flags gflags;
 	int ret;
+
+	if (!pdev->dev.of_node && strcmp(pdev->name, "reg-fixed-voltage"))
+		return -ENODEV;
 
 	drvdata = devm_kzalloc(&pdev->dev, sizeof(struct fixed_voltage_data),
 			       GFP_KERNEL);
@@ -309,17 +337,18 @@ static int reg_fixed_voltage_probe(struct platform_device *pdev)
 		ret = dev_err_probe(&pdev->dev, PTR_ERR(drvdata->dev),
 				    "Failed to register regulator: %ld\n",
 				    PTR_ERR(drvdata->dev));
+		gpiod_put(cfg.ena_gpiod);
 		return ret;
 	}
 
 	platform_set_drvdata(pdev, drvdata);
 
-#ifdef QTI_FIXED_REGULATOR
-	qti_reg_fixed_voltage_init(dev, drvdata->dev);
-#endif
-
 	dev_dbg(&pdev->dev, "%s supplying %duV\n", drvdata->desc.name,
 		drvdata->desc.fixed_uV);
+
+	ret = reg_fixed_get_irqs(dev, drvdata);
+	if (ret)
+		return ret;
 
 	return 0;
 }
@@ -338,12 +367,6 @@ static const struct fixed_dev_type fixed_domain_data = {
 };
 
 static const struct of_device_id fixed_of_match[] = {
-#ifdef QTI_FIXED_REGULATOR
-	{
-		.compatible = "qti-regulator-fixed",
-		.data = &fixed_voltage_data,
-	},
-#endif
 	{
 		.compatible = "regulator-fixed",
 		.data = &fixed_voltage_data,
@@ -365,12 +388,7 @@ MODULE_DEVICE_TABLE(of, fixed_of_match);
 static struct platform_driver regulator_fixed_voltage_driver = {
 	.probe		= reg_fixed_voltage_probe,
 	.driver		= {
-#ifdef QTI_FIXED_REGULATOR
-		.name		= "qti-reg-fixed-voltage",
-		.sync_state	= regulator_proxy_consumer_sync_state,
-#else
 		.name		= "reg-fixed-voltage",
-#endif
 		.of_match_table = of_match_ptr(fixed_of_match),
 	},
 };

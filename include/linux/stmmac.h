@@ -115,7 +115,6 @@ struct stmmac_axi {
 
 #define EST_GCL		1024
 struct stmmac_est {
-	struct mutex lock;
 	int enable;
 	u32 btr_reserve[2];
 	u32 btr_offset[2];
@@ -187,16 +186,22 @@ struct stmmac_safety_feature_cfg {
 	u32 tmouten;
 };
 
-struct emac_emb_smmu_cb_ctx {
-	bool valid;
-	struct platform_device *pdev_master;
-	struct platform_device *smmu_pdev;
-	struct dma_iommu_mapping *mapping;
-	struct iommu_domain *iommu_domain;
-	u32 va_start;
-	u32 va_size;
-	u32 va_end;
-	int ret;
+/* Addresses that may be customized by a platform */
+struct dwmac4_addrs {
+	u32 dma_chan;
+	u32 dma_chan_offset;
+	u32 mtl_chan;
+	u32 mtl_chan_offset;
+	u32 mtl_ets_ctrl;
+	u32 mtl_ets_ctrl_offset;
+	u32 mtl_txq_weight;
+	u32 mtl_txq_weight_offset;
+	u32 mtl_send_slp_cred;
+	u32 mtl_send_slp_cred_offset;
+	u32 mtl_high_cred;
+	u32 mtl_high_cred_offset;
+	u32 mtl_low_cred;
+	u32 mtl_low_cred_offset;
 };
 
 struct plat_stmmacenet_data {
@@ -267,11 +272,6 @@ struct plat_stmmacenet_data {
 	bool en_tx_lpi_clockgating;
 	bool rx_clk_runs_in_lpi;
 	int has_xgmac;
-	unsigned int (*get_plat_tx_coal_frames)
-		(struct sk_buff *skb);
-	u16 (*tx_select_queue)
-		(struct net_device *dev, struct sk_buff *skb,
-			struct net_device *sb_dev);
 	bool vlan_fail_q_en;
 	u8 vlan_fail_q;
 	unsigned int eee_usecs_rate;
@@ -283,16 +283,13 @@ struct plat_stmmacenet_data {
 	bool multi_msi_en;
 	int msi_mac_vec;
 	int msi_wol_vec;
-	int msi_lpi_vec;
 	int msi_sfty_ce_vec;
 	int msi_sfty_ue_vec;
 	int msi_rx_base_vec;
 	int msi_tx_base_vec;
 	bool use_phy_wol;
 	bool sph_disable;
-	struct emac_emb_smmu_cb_ctx stmmac_emb_smmu_ctx;
-	bool phy_intr_en_extn_stm;
-	int has_c22_mdio_probe_capability;
-	bool pcs_v3;
+	bool serdes_up_after_phy_linkup;
+	const struct dwmac4_addrs *dwmac4_addrs;
 };
 #endif

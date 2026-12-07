@@ -47,6 +47,7 @@
 #include <linux/swap_cgroup.h>
 #include "swap.h"
 #include <trace/hooks/bl_hib.h>
+#include <trace/hooks/mm.h>
 
 static bool swap_count_continued(struct swap_info_struct *, pgoff_t,
 				 unsigned char);
@@ -269,11 +270,8 @@ static void discard_swap_cluster(struct swap_info_struct *si,
 }
 
 #ifdef CONFIG_THP_SWAP
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-#define SWAPFILE_CLUSTER HPAGE_CONT_PTE_NR
-#else
-#define SWAPFILE_CLUSTER HPAGE_PMD_NR
-#endif
+#define SWAPFILE_CLUSTER	HPAGE_PMD_NR
+
 #define swap_entry_size(size)	(size)
 #else
 #define SWAPFILE_CLUSTER	256
@@ -730,6 +728,7 @@ static void swap_range_free(struct swap_info_struct *si, unsigned long offset,
 	unsigned long begin = offset;
 	unsigned long end = offset + nr_entries - 1;
 	void (*swap_slot_free_notify)(struct block_device *, unsigned long);
+	trace_android_vh_check_swap_range_free(si, offset, nr_entries);
 
 	if (offset < si->lowest_bit)
 		si->lowest_bit = offset;
@@ -750,20 +749,8 @@ static void swap_range_free(struct swap_info_struct *si, unsigned long offset,
 	while (offset <= end) {
 		arch_swap_invalidate_page(si->type, offset);
 		frontswap_invalidate_page(si->type, offset);
-#ifdef CONFIG_CONT_PTE_HUGEPAGE_64K_ZRAM
-                if(is_thp_swap(si)){
-                        //swap_slot_free_notify only when cluster is free.
-                        unsigned long index = offset / SWAPFILE_CLUSTER;
-                        if(swap_slot_free_notify && cluster_is_free(&si->cluster_info[index]))
-                                swap_slot_free_notify(si->bdev, index);
-                }else {
-                        if (swap_slot_free_notify)
-                                swap_slot_free_notify(si->bdev, offset);
-                }
-#else
-                if (swap_slot_free_notify)
-                        swap_slot_free_notify(si->bdev, offset);
-#endif
+		if (swap_slot_free_notify)
+			swap_slot_free_notify(si->bdev, offset);
 		offset++;
 	}
 	clear_shadow_from_swap_cache(si->type, begin, end);
@@ -1061,33 +1048,6 @@ static void swap_free_cluster(struct swap_info_struct *si, unsigned long idx)
 	swap_range_free(si, offset, SWAPFILE_CLUSTER);
 }
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-bool thp_swap_is_free(void)
-{
-	bool ret = false;
-	int type = 0;
-	unsigned long tot, free;
-
-	spin_lock(&swap_lock);
-	for (type = 0; type < nr_swapfiles; type++) {
-		struct swap_info_struct *si = swap_info[type];
-
-		if (is_thp_swap(si)) {
-			if ((si->flags & SWP_USED) && !(si->flags & SWP_WRITEOK))
-				goto out;
-
-			free = si->pages - si->inuse_pages;
-			tot = si->pages;
-			ret = free > (tot >> 6);
-			goto out;
-		}
-	}
-out:
-	spin_unlock(&swap_lock);
-	return ret;
-}
-#endif
-
 int get_swap_pages(int n_goal, swp_entry_t swp_entries[], int entry_size)
 {
 	unsigned long size = swap_entry_size(entry_size);
@@ -1095,6 +1055,7 @@ int get_swap_pages(int n_goal, swp_entry_t swp_entries[], int entry_size)
 	long avail_pgs;
 	int n_ret = 0;
 	int node;
+	bool bypass = false;
 
 	/* Only single cluster request supported */
 	WARN_ON_ONCE(n_goal > 1 && size == SWAPFILE_CLUSTER);
@@ -1114,10 +1075,9 @@ int get_swap_pages(int n_goal, swp_entry_t swp_entries[], int entry_size)
 start_over:
 	node = numa_node_id();
 	plist_for_each_entry_safe(si, next, &swap_avail_heads[node], avail_lists[node]) {
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-		if ((entry_size == SWAPFILE_CLUSTER) ^ is_thp_swap(si))
-			continue;
-#endif
+		trace_android_vh_pick_swap_device_bypass(swp_entries, si, &bypass);
+		if(bypass)
+			goto nextsi;
 		/* requeue si to after same-priority siblings */
 		plist_requeue(&si->avail_lists[node], &swap_avail_heads[node]);
 		spin_unlock(&swap_avail_lock);
@@ -1153,9 +1113,6 @@ start_over:
 
 		spin_lock(&swap_avail_lock);
 nextsi:
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-		goto done;
-#endif
 		/*
 		 * if we got here, it's likely that si was almost full before,
 		 * and since scan_swap_map_slots() can drop the si->lock,
@@ -1170,9 +1127,7 @@ nextsi:
 		if (plist_node_empty(&next->avail_lists[node]))
 			goto start_over;
 	}
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-done:
-#endif
+
 	spin_unlock(&swap_avail_lock);
 
 check_out:
@@ -1339,11 +1294,11 @@ struct swap_info_struct *get_swap_device(swp_entry_t entry)
 
 	return si;
 bad_nofile:
-	pr_err("%s: %s%08lx\n", __func__, Bad_file, entry.val);
+	pr_err_ratelimited("%s: %s%08lx\n", __func__, Bad_file, entry.val);
 out:
 	return NULL;
 put_out:
-	pr_err("%s: %s%08lx\n", __func__, Bad_offset, entry.val);
+	pr_err_ratelimited("%s: %s%08lx\n", __func__, Bad_offset, entry.val);
 	percpu_ref_put(&si->users);
 	return NULL;
 }
@@ -1993,6 +1948,8 @@ static inline int unuse_pmd_range(struct vm_area_struct *vma, pud_t *pud,
 	pmd = pmd_offset(pud, addr);
 	do {
 		cond_resched();
+		if (signal_pending(current))
+			return -ERESTARTSYS;
 		next = pmd_addr_end(addr, end);
 		if (pmd_none_or_trans_huge_or_clear_bad(pmd))
 			continue;
@@ -2071,6 +2028,8 @@ static int unuse_mm(struct mm_struct *mm, unsigned int type)
 	VMA_ITERATOR(vmi, mm, 0);
 
 	mmap_read_lock(mm);
+	if (check_stable_address_space(mm))
+		goto unlock;
 	for_each_vma(vmi, vma) {
 		if (vma->anon_vma && !is_vm_hugetlb_page(vma)) {
 			ret = unuse_vma(vma, type);
@@ -2080,6 +2039,7 @@ static int unuse_mm(struct mm_struct *mm, unsigned int type)
 
 		cond_resched();
 	}
+unlock:
 	mmap_read_unlock(mm);
 	return ret;
 }
@@ -2205,7 +2165,7 @@ retry:
 	if (READ_ONCE(si->inuse_pages)) {
 		if (!signal_pending(current))
 			goto retry;
-		return -EINTR;
+		return -ERESTARTSYS;
 	}
 
 	return 0;
@@ -2541,6 +2501,7 @@ SYSCALL_DEFINE1(swapoff, const char __user *, specialfile)
 	set_current_oom_origin();
 	err = try_to_unuse(p->type);
 	clear_current_oom_origin();
+	trace_android_vh_swap_device_swapoff(p);
 
 	if (err) {
 		/* re-insert swap space back into swap_list */
@@ -3130,6 +3091,13 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
 		error = -EBUSY;
 		goto bad_swap_unlock_inode;
 	}
+	if (IS_ENCRYPTED(inode)) {
+		pr_warn_once(
+			"Filesystem-level encrypted swapfile '%s' is unsupported. Create a loop device over it, or use dm-crypt\n",
+			name->name);
+		error = -EINVAL;
+		goto bad_swap_unlock_inode;
+	}
 
 	/*
 	 * Read the swap header.
@@ -3290,18 +3258,10 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
 		(p->flags & SWP_PAGE_DISCARD) ? "c" : "",
 		(frontswap_map) ? "FS" : "");
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	/*
-	 * this is used to check whether add a normal swap device where is just
-	 * for base page.
-	 */
-	if (is_thp_swap(p))
-		CHP_BUG_ON(p->bdev->bd_disk->android_kabi_reserved1 != THP_SWAP_PRIO_MAGIC);
-	pr_info("swapon %s_swap\n", is_thp_swap(p) ? "chp" : "normal");
-#endif
 	mutex_unlock(&swapon_mutex);
 	atomic_inc(&proc_poll_event);
 	wake_up_interruptible(&proc_poll_wait);
+	trace_android_vh_swap_device_swapon(p);
 
 	error = 0;
 	goto out;

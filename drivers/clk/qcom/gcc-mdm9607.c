@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2021, Konrad Dybcio <konrad.dybcio@somainline.org>
- * Copyright (c) 2023, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/kernel.h>
@@ -25,28 +24,18 @@
 #include "clk-branch.h"
 #include "reset.h"
 #include "gdsc.h"
-#include "vdd-level-mdm9607.h"
-
-static DEFINE_VDD_REGULATORS(vdd_dig, VDD_NUM, 1, vdd_corner);
 
 enum {
 	P_XO,
 	P_GPLL0,
 	P_GPLL1,
 	P_GPLL2,
-	P_EMAC_0_TX_CLK,
-	P_EMAC_0_125M_CLK,
 	P_SLEEP_CLK,
 };
-
-static unsigned int soft_vote_gpll0;
 
 static struct clk_alpha_pll gpll0_early = {
 	.offset = 0x21000,
 	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_DEFAULT],
-	.soft_vote = &soft_vote_gpll0,
-	.soft_vote_mask = PLL_SOFT_VOTE_PRIMARY,
-	.flags = SUPPORTS_FSM_MODE,
 	.clkr = {
 		.enable_reg = 0x45000,
 		.enable_mask = BIT(0),
@@ -55,27 +44,6 @@ static struct clk_alpha_pll gpll0_early = {
 			.name = "gpll0_early",
 			.parent_data = &(const struct clk_parent_data){
 				.fw_name = "xo",
-			},
-			.num_parents = 1,
-			.ops = &clk_alpha_pll_ops,
-		},
-	},
-};
-
-static struct clk_alpha_pll gpll0_ao = {
-	.offset = 0x21000,
-	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_DEFAULT],
-	.soft_vote = &soft_vote_gpll0,
-	.soft_vote_mask = PLL_SOFT_VOTE_CPU,
-	.flags = SUPPORTS_FSM_MODE,
-	.clkr = {
-		.enable_reg = 0x45000,
-		.enable_mask = BIT(0),
-		.hw.init = &(struct clk_init_data)
-		{
-			.name = "gpll0_ao",
-			.parent_data = &(const struct clk_parent_data){
-				.fw_name = "xo_ao",
 			},
 			.num_parents = 1,
 			.ops = &clk_alpha_pll_ops,
@@ -153,7 +121,7 @@ static struct clk_alpha_pll gpll2_early = {
 	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_DEFAULT],
 	.clkr = {
 		.enable_reg = 0x45000,
-		.enable_mask = BIT(3), /* Yeah, apparently it's not 2 */
+		.enable_mask = BIT(3), /* BIT(2) is used for BIMC PLL */
 		.hw.init = &(struct clk_init_data)
 		{
 			.name = "gpll2_early",
@@ -190,42 +158,6 @@ static const struct clk_parent_data gcc_xo_gpll0_gpll2[] = {
 	{ .hw = &gpll2.clkr.hw },
 };
 
-static const struct parent_map gcc_xo_gpll0_gpll1_gpll2_map[] = {
-	{ P_XO, 0 },
-	{ P_GPLL0, 1 },
-	{ P_GPLL1, 2 },
-	{ P_GPLL2, 3 },
-};
-
-static const struct clk_parent_data gcc_xo_gpll0_gpll1_gpll2[] = {
-	{ .fw_name = "xo" },
-	{ .hw = &gpll0.clkr.hw },
-	{ .hw = &gpll1_vote.hw },
-	{ .hw = &gpll2.clkr.hw },
-};
-
-static const struct parent_map gcc_xo_emac_0_125m_tx_map[] = {
-	{ P_XO, 0 },
-	{ P_EMAC_0_125M_CLK, 1 },
-	{ P_EMAC_0_TX_CLK, 2 },
-};
-
-static const struct clk_parent_data gcc_xo_emac_0_125m_tx[] = {
-	{ .fw_name = "xo" },
-	{ .fw_name = "emac_0_125m_clk" },
-	{ .fw_name = "emac_0_tx_clk" },
-};
-
-static const struct parent_map gcc_xo_emac_0_125m_map[] = {
-	{ P_XO, 0 },
-	{ P_EMAC_0_125M_CLK, 1 },
-};
-
-static const struct clk_parent_data gcc_xo_emac_0_125m[] = {
-	{ .fw_name = "xo" },
-	{ .fw_name = "emac_0_125m_clk" },
-};
-
 static const struct freq_tbl ftbl_apss_ahb_clk[] = {
 	F(19200000, P_XO, 1, 0, 0),
 	F(50000000, P_GPLL0, 16, 0, 0),
@@ -243,7 +175,6 @@ static struct clk_rcg2 apss_ahb_clk_src = {
 		.parent_data = gcc_xo_gpll0,
 		.num_parents = 2,
 		.ops = &clk_rcg2_ops,
-		.flags = CLK_IS_CRITICAL,
 	},
 };
 
@@ -263,12 +194,6 @@ static struct clk_rcg2 blsp1_qup1_i2c_apps_clk_src = {
 		.parent_data = gcc_xo_gpll0,
 		.num_parents = 2,
 		.ops = &clk_rcg2_ops,
-	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 50000000},
 	},
 };
 
@@ -295,13 +220,6 @@ static struct clk_rcg2 blsp1_qup1_spi_apps_clk_src = {
 		.num_parents = 2,
 		.ops = &clk_rcg2_ops,
 	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 25000000,
-			[VDD_NOMINAL] = 50000000},
-	},
 };
 
 static struct clk_rcg2 blsp1_qup2_i2c_apps_clk_src = {
@@ -314,12 +232,6 @@ static struct clk_rcg2 blsp1_qup2_i2c_apps_clk_src = {
 		.parent_data = gcc_xo_gpll0,
 		.num_parents = 2,
 		.ops = &clk_rcg2_ops,
-	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 50000000},
 	},
 };
 
@@ -335,13 +247,6 @@ static struct clk_rcg2 blsp1_qup2_spi_apps_clk_src = {
 		.num_parents = 2,
 		.ops = &clk_rcg2_ops,
 	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 25000000,
-			[VDD_NOMINAL] = 50000000},
-	},
 };
 
 static struct clk_rcg2 blsp1_qup3_i2c_apps_clk_src = {
@@ -354,12 +259,6 @@ static struct clk_rcg2 blsp1_qup3_i2c_apps_clk_src = {
 		.parent_data = gcc_xo_gpll0,
 		.num_parents = 2,
 		.ops = &clk_rcg2_ops,
-	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 50000000},
 	},
 };
 
@@ -375,13 +274,6 @@ static struct clk_rcg2 blsp1_qup3_spi_apps_clk_src = {
 		.num_parents = 2,
 		.ops = &clk_rcg2_ops,
 	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 18180000,
-			[VDD_NOMINAL] = 36360000},
-	},
 };
 
 static struct clk_rcg2 blsp1_qup4_i2c_apps_clk_src = {
@@ -394,12 +286,6 @@ static struct clk_rcg2 blsp1_qup4_i2c_apps_clk_src = {
 		.parent_data = gcc_xo_gpll0,
 		.num_parents = 2,
 		.ops = &clk_rcg2_ops,
-	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 50000000},
 	},
 };
 
@@ -415,13 +301,6 @@ static struct clk_rcg2 blsp1_qup4_spi_apps_clk_src = {
 		.num_parents = 2,
 		.ops = &clk_rcg2_ops,
 	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 25000000,
-			[VDD_NOMINAL] = 50000000},
-	},
 };
 
 static struct clk_rcg2 blsp1_qup5_i2c_apps_clk_src = {
@@ -434,12 +313,6 @@ static struct clk_rcg2 blsp1_qup5_i2c_apps_clk_src = {
 		.parent_data = gcc_xo_gpll0,
 		.num_parents = 2,
 		.ops = &clk_rcg2_ops,
-	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 50000000},
 	},
 };
 
@@ -455,13 +328,6 @@ static struct clk_rcg2 blsp1_qup5_spi_apps_clk_src = {
 		.num_parents = 2,
 		.ops = &clk_rcg2_ops,
 	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 25000000,
-			[VDD_NOMINAL] = 50000000},
-	},
 };
 
 static struct clk_rcg2 blsp1_qup6_i2c_apps_clk_src = {
@@ -474,12 +340,6 @@ static struct clk_rcg2 blsp1_qup6_i2c_apps_clk_src = {
 		.parent_data = gcc_xo_gpll0,
 		.num_parents = 2,
 		.ops = &clk_rcg2_ops,
-	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 50000000},
 	},
 };
 
@@ -494,13 +354,6 @@ static struct clk_rcg2 blsp1_qup6_spi_apps_clk_src = {
 		.parent_data = gcc_xo_gpll0,
 		.num_parents = 2,
 		.ops = &clk_rcg2_ops,
-	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 25000000,
-			[VDD_NOMINAL] = 50000000},
 	},
 };
 
@@ -535,13 +388,6 @@ static struct clk_rcg2 blsp1_uart1_apps_clk_src = {
 		.num_parents = 2,
 		.ops = &clk_rcg2_ops,
 	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 48480000,
-			[VDD_NOMINAL] = 64000000},
-	},
 };
 
 static struct clk_rcg2 blsp1_uart2_apps_clk_src = {
@@ -555,13 +401,6 @@ static struct clk_rcg2 blsp1_uart2_apps_clk_src = {
 		.parent_data = gcc_xo_gpll0,
 		.num_parents = 2,
 		.ops = &clk_rcg2_ops,
-	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 48480000,
-			[VDD_NOMINAL] = 64000000},
 	},
 };
 
@@ -577,13 +416,6 @@ static struct clk_rcg2 blsp1_uart3_apps_clk_src = {
 		.num_parents = 2,
 		.ops = &clk_rcg2_ops,
 	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 48480000,
-			[VDD_NOMINAL] = 64000000},
-	},
 };
 
 static struct clk_rcg2 blsp1_uart4_apps_clk_src = {
@@ -597,13 +429,6 @@ static struct clk_rcg2 blsp1_uart4_apps_clk_src = {
 		.parent_data = gcc_xo_gpll0,
 		.num_parents = 2,
 		.ops = &clk_rcg2_ops,
-	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 48480000,
-			[VDD_NOMINAL] = 64000000},
 	},
 };
 
@@ -619,13 +444,6 @@ static struct clk_rcg2 blsp1_uart5_apps_clk_src = {
 		.num_parents = 2,
 		.ops = &clk_rcg2_ops,
 	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 48480000,
-			[VDD_NOMINAL] = 64000000},
-	},
 };
 
 static struct clk_rcg2 blsp1_uart6_apps_clk_src = {
@@ -639,13 +457,6 @@ static struct clk_rcg2 blsp1_uart6_apps_clk_src = {
 		.parent_data = gcc_xo_gpll0,
 		.num_parents = 2,
 		.ops = &clk_rcg2_ops,
-	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 48480000,
-			[VDD_NOMINAL] = 64000000},
 	},
 };
 
@@ -668,13 +479,6 @@ static struct clk_rcg2 crypto_clk_src = {
 		.num_parents = 2,
 		.ops = &clk_rcg2_ops,
 	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 80000000,
-			[VDD_NOMINAL] = 160000000},
-	},
 };
 
 static const struct freq_tbl ftbl_gcc_gp1_3_clk[] = {
@@ -694,13 +498,6 @@ static struct clk_rcg2 gp1_clk_src = {
 		.num_parents = ARRAY_SIZE(gcc_xo_gpll0_gpll1_sleep),
 		.ops = &clk_rcg2_ops,
 	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 100000000,
-			[VDD_NOMINAL] = 200000000},
-	},
 };
 
 static struct clk_rcg2 gp2_clk_src = {
@@ -715,13 +512,6 @@ static struct clk_rcg2 gp2_clk_src = {
 		.num_parents = ARRAY_SIZE(gcc_xo_gpll0_gpll1_sleep),
 		.ops = &clk_rcg2_ops,
 	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 100000000,
-			[VDD_NOMINAL] = 200000000},
-	},
 };
 
 static struct clk_rcg2 gp3_clk_src = {
@@ -735,13 +525,6 @@ static struct clk_rcg2 gp3_clk_src = {
 		.parent_data = gcc_xo_gpll0_gpll1_sleep,
 		.num_parents = ARRAY_SIZE(gcc_xo_gpll0_gpll1_sleep),
 		.ops = &clk_rcg2_ops,
-	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 100000000,
-			[VDD_NOMINAL] = 200000000},
 	},
 };
 
@@ -760,12 +543,6 @@ static struct clk_rcg2 pdm2_clk_src = {
 		.parent_data = gcc_xo_gpll0,
 		.num_parents = 2,
 		.ops = &clk_rcg2_ops,
-	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 64000000},
 	},
 };
 
@@ -793,13 +570,6 @@ static struct clk_rcg2 sdcc1_apps_clk_src = {
 		.num_parents = 2,
 		.ops = &clk_rcg2_floor_ops,
 	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 50000000,
-			[VDD_NOMINAL] = 200000000},
-	},
 };
 
 static struct clk_rcg2 sdcc2_apps_clk_src = {
@@ -813,33 +583,6 @@ static struct clk_rcg2 sdcc2_apps_clk_src = {
 		.parent_data = gcc_xo_gpll0,
 		.num_parents = 2,
 		.ops = &clk_rcg2_floor_ops,
-	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 50000000,
-			[VDD_NOMINAL] = 200000000},
-	},
-};
-
-static const struct freq_tbl ftbl_gcc_apss_tcu_clk[] = {
-	F(155000000, P_GPLL2, 6, 0, 0),
-	F(310000000, P_GPLL2, 3, 0, 0),
-	F(400000000, P_GPLL0, 2, 0, 0),
-	{ }
-};
-
-static struct clk_rcg2 apss_tcu_clk_src = {
-	.cmd_rcgr = 0x1207c,
-	.hid_width = 5,
-	.parent_map = gcc_xo_gpll0_gpll1_gpll2_map,
-	.freq_tbl = ftbl_gcc_apss_tcu_clk,
-	.clkr.hw.init = &(struct clk_init_data){
-		.name = "apss_tcu_clk_src",
-		.parent_data = gcc_xo_gpll0_gpll1_gpll2,
-		.num_parents = 4,
-		.ops = &clk_rcg2_ops,
 	},
 };
 
@@ -863,87 +606,6 @@ static struct clk_rcg2 usb_hs_system_clk_src = {
 		.num_parents = 2,
 		.ops = &clk_rcg2_ops,
 	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 69570000,
-			[VDD_NOMINAL] = 133330000,
-			[VDD_HIGH] = 177780000},
-	},
-};
-
-static const struct freq_tbl ftbl_emac_0_125m_clk_src[] = {
-	F(19200000, P_XO, 1, 0, 0),
-	F(25000000, P_EMAC_0_125M_CLK, 5, 0, 0),
-	F(125000000, P_EMAC_0_125M_CLK, 1, 0, 0),
-	{ }
-};
-
-static struct clk_rcg2 emac_0_125m_clk_src = {
-	.cmd_rcgr = 0x4e028,
-	.hid_width = 5,
-	.parent_map = gcc_xo_emac_0_125m_map,
-	.freq_tbl = ftbl_emac_0_125m_clk_src,
-	.clkr.hw.init = &(struct clk_init_data){
-		.name = "emac_0_125m_clk_src",
-		.parent_data = gcc_xo_emac_0_125m,
-		.num_parents = ARRAY_SIZE(gcc_xo_emac_0_125m),
-		.ops = &clk_rcg2_ops,
-	},
-};
-
-static const struct freq_tbl ftbl_emac_0_sys_25m_clk_src[] = {
-	F(19200000, P_XO, 1, 0, 0),
-	F(25000000, P_EMAC_0_125M_CLK, 5, 0, 0),
-	F(125000000, P_EMAC_0_125M_CLK, 1, 0, 0),
-	{ }
-};
-
-static struct clk_rcg2 emac_0_sys_25m_clk_src = {
-	.cmd_rcgr = 0x4e03c,
-	.hid_width = 5,
-	.parent_map = gcc_xo_emac_0_125m_map,
-	.freq_tbl = ftbl_emac_0_sys_25m_clk_src,
-	.clkr.hw.init = &(struct clk_init_data){
-		.name = "emac_0_sys_25m_clk_src",
-		.parent_data = gcc_xo_emac_0_125m,
-		.num_parents = ARRAY_SIZE(gcc_xo_emac_0_125m),
-		.ops = &clk_rcg2_ops,
-	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 25000000,
-			[VDD_NOMINAL] = 125000000},
-	},
-};
-
-static const struct freq_tbl ftbl_emac_0_tx_clk_src[] = {
-	F(19200000, P_XO, 1, 0, 0),
-	F(125000000, P_EMAC_0_TX_CLK, 1, 0, 0),
-	{ }
-};
-
-static struct clk_rcg2 emac_0_tx_clk_src = {
-	.cmd_rcgr = 0x4e014,
-	.hid_width = 5,
-	.parent_map = gcc_xo_emac_0_125m_tx_map,
-	.freq_tbl = ftbl_emac_0_tx_clk_src,
-	.clkr.hw.init = &(struct clk_init_data){
-		.name = "emac_0_tx_clk_src",
-		.parent_data = gcc_xo_emac_0_125m_tx,
-		.num_parents = ARRAY_SIZE(gcc_xo_emac_0_125m_tx),
-		.ops = &clk_rcg2_ops,
-	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 25000000,
-			[VDD_NOMINAL] = 125000000},
-	},
 };
 
 static const struct freq_tbl ftbl_usb_hsic_clk_src[] = {
@@ -961,12 +623,6 @@ static struct clk_rcg2 usb_hsic_clk_src = {
 		.parent_data = gcc_xo_gpll0_gpll2,
 		.num_parents = ARRAY_SIZE(gcc_xo_gpll0_gpll2),
 		.ops = &clk_rcg2_ops,
-	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 480000000},
 	},
 };
 
@@ -986,40 +642,26 @@ static struct clk_rcg2 usb_hsic_io_cal_clk_src = {
 		.num_parents = ARRAY_SIZE(gcc_xo_gpll0),
 		.ops = &clk_rcg2_ops,
 	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 9600000},
-	},
 };
 
 static const struct freq_tbl ftbl_usb_hsic_system_clk_src[] = {
-	F(19200000, P_XO,    1, 0, 0),
-	F(57142857, P_GPLL0, 14, 0, 0),
-	F(133333333, P_GPLL0, 6, 0, 0),
-	F(177777777, P_GPLL0, 4.5, 0, 0),
+	F(19200000, P_XO, 1, 0, 0),
+	F(57140000, P_GPLL0, 14, 0, 0),
+	F(133330000, P_GPLL0, 6, 0, 0),
+	F(177778000, P_GPLL0, 4.5, 0, 0),
 	{ }
 };
 
 static struct clk_rcg2 usb_hsic_system_clk_src = {
 	.cmd_rcgr = 0x3d000,
 	.hid_width = 5,
+	.parent_map = gcc_xo_gpll0_map,
 	.freq_tbl = ftbl_usb_hsic_system_clk_src,
-	.parent_map = gcc_xo_gpll0_gpll2_map,
 	.clkr.hw.init = &(struct clk_init_data){
 		.name = "usb_hsic_system_clk_src",
-		.parent_data = gcc_xo_gpll0_gpll2,
-		.num_parents = ARRAY_SIZE(gcc_xo_gpll0_gpll2),
+		.parent_data = gcc_xo_gpll0,
+		.num_parents = ARRAY_SIZE(gcc_xo_gpll0),
 		.ops = &clk_rcg2_ops,
-	},
-	.clkr.vdd_data = {
-		.vdd_class = &vdd_dig,
-		.num_rate_max = VDD_NUM,
-		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 57140000,
-			[VDD_NOMINAL] = 133330000,
-			[VDD_HIGH] = 177778000},
 	},
 };
 
@@ -1031,6 +673,24 @@ static struct clk_branch gcc_blsp1_ahb_clk = {
 		.enable_mask = BIT(10),
 		.hw.init = &(struct clk_init_data){
 			.name = "gcc_blsp1_ahb_clk",
+			.ops = &clk_branch2_ops,
+		},
+	},
+};
+
+static struct clk_branch gcc_blsp1_sleep_clk = {
+	.halt_reg = 0x1004,
+	.halt_check = BRANCH_HALT_VOTED,
+	.clkr = {
+		.enable_reg = 0x45004,
+		.enable_mask = BIT(9),
+		.hw.init = &(struct clk_init_data){
+			.name = "gcc_blsp1_sleep_clk",
+			.parent_data = &(const struct clk_parent_data){
+				.fw_name = "sleep_clk",
+			},
+			.num_parents = 1,
+			.flags = CLK_SET_RATE_PARENT,
 			.ops = &clk_branch2_ops,
 		},
 	},
@@ -1327,7 +987,6 @@ static struct clk_branch gcc_crypto_ahb_clk = {
 		.enable_mask = BIT(0),
 		.hw.init = &(struct clk_init_data){
 			.name = "gcc_crypto_ahb_clk",
-			.flags = CLK_SET_RATE_PARENT,
 			.ops = &clk_branch2_ops,
 		},
 	},
@@ -1341,7 +1000,6 @@ static struct clk_branch gcc_crypto_axi_clk = {
 		.enable_mask = BIT(1),
 		.hw.init = &(struct clk_init_data){
 			.name = "gcc_crypto_axi_clk",
-			.flags = CLK_SET_RATE_PARENT,
 			.ops = &clk_branch2_ops,
 		},
 	},
@@ -1415,7 +1073,6 @@ static struct clk_branch gcc_mss_cfg_ahb_clk = {
 		.enable_mask = BIT(0),
 		.hw.init = &(struct clk_init_data){
 			.name = "gcc_mss_cfg_ahb_clk",
-			.flags = CLK_SET_RATE_PARENT,
 			.ops = &clk_branch2_ops,
 		},
 	},
@@ -1443,7 +1100,6 @@ static struct clk_branch gcc_pdm_ahb_clk = {
 		.enable_mask = BIT(0),
 		.hw.init = &(struct clk_init_data){
 			.name = "gcc_pdm_ahb_clk",
-			.flags = CLK_SET_RATE_PARENT,
 			.ops = &clk_branch2_ops,
 		},
 	},
@@ -1457,7 +1113,6 @@ static struct clk_branch gcc_prng_ahb_clk = {
 		.enable_mask = BIT(8),
 		.hw.init = &(struct clk_init_data){
 			.name = "gcc_prng_ahb_clk",
-			.flags = CLK_SET_RATE_PARENT,
 			.ops = &clk_branch2_ops,
 		},
 	},
@@ -1470,7 +1125,6 @@ static struct clk_branch gcc_sdcc1_ahb_clk = {
 		.enable_mask = BIT(0),
 		.hw.init = &(struct clk_init_data){
 			.name = "gcc_sdcc1_ahb_clk",
-			.flags = CLK_SET_RATE_PARENT,
 			.ops = &clk_branch2_ops,
 		},
 	},
@@ -1498,7 +1152,6 @@ static struct clk_branch gcc_sdcc2_ahb_clk = {
 		.enable_mask = BIT(0),
 		.hw.init = &(struct clk_init_data){
 			.name = "gcc_sdcc2_ahb_clk",
-			.flags = CLK_SET_RATE_PARENT,
 			.ops = &clk_branch2_ops,
 		},
 	},
@@ -1552,7 +1205,6 @@ static struct clk_branch gcc_smmu_cfg_clk = {
 		.enable_mask = BIT(12),
 		.hw.init = &(struct clk_init_data){
 			.name = "gcc_smmu_cfg_clk",
-			.flags = CLK_SET_RATE_PARENT,
 			.ops = &clk_branch2_ops,
 		},
 	},
@@ -1600,7 +1252,6 @@ static struct clk_branch gcc_usb_hs_phy_cfg_ahb_clk = {
 		.enable_mask = BIT(0),
 		.hw.init = &(struct clk_init_data){
 			.name = "gcc_usb_hs_phy_cfg_ahb_clk",
-			.flags = CLK_SET_RATE_PARENT,
 			.ops = &clk_branch2_ops,
 		},
 	},
@@ -1613,7 +1264,6 @@ static struct clk_branch gcc_usb_hs_ahb_clk = {
 		.enable_mask = BIT(0),
 		.hw.init = &(struct clk_init_data){
 			.name = "gcc_usb_hs_ahb_clk",
-			.flags = CLK_SET_RATE_PARENT,
 			.ops = &clk_branch2_ops,
 		},
 	},
@@ -1648,7 +1298,7 @@ static struct clk_branch gcc_apss_ahb_clk = {
 };
 
 static struct clk_branch gcc_apss_axi_clk = {
-	.halt_reg = 0x4601c,
+	.halt_reg = 0x46020,
 	.halt_check = BRANCH_HALT_VOTED,
 	.clkr = {
 		.enable_reg = 0x45004,
@@ -1660,213 +1310,9 @@ static struct clk_branch gcc_apss_axi_clk = {
 	},
 };
 
-static struct clk_branch gcc_emac_0_125m_clk = {
-	.halt_reg = 0x4e010,
-	.halt_check = BRANCH_HALT,
-	.clkr = {
-		.enable_reg = 0x4e010,
-		.enable_mask = BIT(0),
-		.hw.init = &(struct clk_init_data){
-			.name = "gcc_emac_0_125m_clk",
-			.parent_hws = (const struct clk_hw *[]){ &emac_0_125m_clk_src.clkr.hw },
-			.num_parents = 1,
-			.flags = CLK_SET_RATE_PARENT,
-			.ops = &clk_branch2_ops,
-		},
-	},
-};
-
-static struct clk_branch gcc_emac_0_ahb_clk = {
-	.halt_reg = 0x4e000,
-	.halt_check = BRANCH_HALT,
-	.clkr = {
-		.enable_reg = 0x4e000,
-		.enable_mask = BIT(0),
-		.hw.init = &(struct clk_init_data){
-			.name = "gcc_emac_0_ahb_clk",
-			.ops = &clk_branch2_ops,
-		},
-	},
-};
-
-static struct clk_branch gcc_emac_0_axi_clk = {
-	.halt_reg = 0x4e008,
-	.halt_check = BRANCH_HALT,
-	.clkr = {
-		.enable_reg = 0x4e008,
-		.enable_mask = BIT(0),
-		.hw.init = &(struct clk_init_data){
-			.name = "gcc_emac_0_axi_clk",
-			.ops = &clk_branch2_ops,
-		},
-	},
-};
-
-static struct clk_branch gcc_emac_0_sys_25m_clk = {
-	.halt_reg = 0x4e038,
-	.halt_check = BRANCH_HALT,
-	.clkr = {
-		.enable_reg = 0x4e038,
-		.enable_mask = BIT(0),
-		.hw.init = &(struct clk_init_data){
-			.name = "gcc_emac_0_sys_25m_clk",
-			.parent_hws = (const struct clk_hw *[]){ &emac_0_125m_clk_src.clkr.hw },
-			.num_parents = 1,
-			.flags = CLK_SET_RATE_PARENT,
-			.ops = &clk_branch2_ops,
-		},
-	},
-};
-
-static struct clk_branch gcc_emac_0_sys_clk = {
-	.halt_reg = 0x4e034,
-	.halt_check = BRANCH_HALT,
-	.clkr = {
-		.enable_reg = 0x4e034,
-		.enable_mask = BIT(0),
-		.hw.init = &(struct clk_init_data){
-			.name = "gcc_emac_0_sys_clk",
-			.parent_hws = (const struct clk_hw *[]){ &emac_0_125m_clk_src.clkr.hw },
-			.num_parents = 1,
-			.flags = CLK_SET_RATE_PARENT,
-			.ops = &clk_branch2_ops,
-		},
-	},
-};
-
-static struct clk_branch gcc_emac_0_tx_clk = {
-	.halt_reg = 0x4e00c,
-	.halt_check = BRANCH_HALT,
-	.clkr = {
-		.enable_reg = 0x4e00c,
-		.enable_mask = BIT(0),
-		.hw.init = &(struct clk_init_data){
-			.name = "gcc_emac_0_tx_clk",
-			.parent_hws = (const struct clk_hw *[]){ &emac_0_tx_clk_src.clkr.hw },
-			.num_parents = 1,
-			.flags = CLK_SET_RATE_PARENT,
-			.ops = &clk_branch2_ops,
-		},
-	},
-};
-
-static struct clk_branch gcc_emac_0_rx_clk = {
-	.halt_reg = 0x4e030,
-	.halt_check = BRANCH_HALT_DELAY,
-	.clkr = {
-		.enable_reg = 0x4e030,
-		.enable_mask = BIT(0),
-		.hw.init = &(struct clk_init_data){
-			.name = "gcc_emac_0_rx_clk",
-			.ops = &clk_branch2_ops,
-		},
-	},
-};
-
-static struct clk_branch gcc_usb_hsic_ahb_clk = {
-	.halt_reg = 0X3d04c,
-	.halt_check = BRANCH_HALT,
-	.clkr = {
-		.enable_reg = 0X3d04c,
-		.enable_mask = BIT(0),
-		.hw.init = &(struct clk_init_data){
-			.name = "gcc_usb_hsic_ahb_clk",
-			.ops = &clk_branch2_ops,
-		},
-	},
-};
-
-static struct clk_branch gcc_usb_hsic_clk = {
-	.halt_reg = 0x3d050,
-	.halt_check = BRANCH_HALT,
-	.clkr = {
-		.enable_reg = 0x3d050,
-		.enable_mask = BIT(0),
-		.hw.init = &(struct clk_init_data){
-			.name = "gcc_usb_hsic_clk",
-			.parent_hws = (const struct clk_hw *[]){ &usb_hsic_clk_src.clkr.hw },
-			.num_parents = 1,
-			.flags = CLK_SET_RATE_PARENT,
-			.ops = &clk_branch2_ops,
-		},
-	},
-};
-
-static struct clk_branch gcc_usb_hsic_io_cal_clk = {
-	.halt_reg = 0x3d054,
-	.halt_check = BRANCH_HALT,
-	.clkr = {
-		.enable_reg = 0x3d054,
-		.enable_mask = BIT(0),
-		.hw.init = &(struct clk_init_data){
-			.name = "gcc_usb_hsic_io_cal_clk",
-			.parent_hws = (const struct clk_hw *[]){ &usb_hsic_io_cal_clk_src.clkr.hw },
-			.num_parents = 1,
-			.flags = CLK_SET_RATE_PARENT,
-			.ops = &clk_branch2_ops,
-		},
-	},
-};
-
-static struct clk_branch gcc_usb_hsic_io_cal_sleep_clk = {
-	.halt_reg = 0x3d058,
-	.halt_check = BRANCH_HALT,
-	.clkr = {
-		.enable_reg = 0x3d058,
-		.enable_mask = BIT(0),
-		.hw.init = &(struct clk_init_data){
-			.name = "gcc_usb_hsic_io_cal_sleep_clk",
-			.ops = &clk_branch2_ops,
-		},
-	},
-};
-
-static struct clk_branch gcc_usb_hsic_system_clk = {
-	.halt_reg = 0x3d048,
-	.halt_check = BRANCH_HALT,
-	.clkr = {
-		.enable_reg = 0x3d048,
-		.enable_mask = BIT(0),
-		.hw.init = &(struct clk_init_data){
-			.name = "gcc_usb_hsic_system_clk",
-			.parent_hws = (const struct clk_hw *[]){ &usb_hsic_system_clk_src.clkr.hw },
-			.num_parents = 1,
-			.flags = CLK_SET_RATE_PARENT,
-			.ops = &clk_branch2_ops,
-		},
-	},
-};
-
-static struct clk_branch gcc_usb2_hs_phy_only_clk = {
-	.halt_reg = 0x41034,
-	.halt_check = BRANCH_HALT,
-	.clkr = {
-		.enable_reg = 0x41034,
-		.enable_mask = BIT(0),
-		.hw.init = &(struct clk_init_data){
-			.name = "gcc_usb2_hs_phy_only_clk",
-			.ops = &clk_branch2_ops,
-		},
-	},
-};
-
-static struct clk_branch gcc_qusb2_phy_clk = {
-	.halt_reg = 0x4103C,
-	.halt_check = BRANCH_HALT,
-	.clkr = {
-		.enable_reg = 0x4103C,
-		.enable_mask = BIT(0),
-		.hw.init = &(struct clk_init_data){
-		.name = "gcc_usb2_phy_clk",
-		.ops = &clk_branch2_ops,
-		},
-	},
-};
-
 static struct clk_regmap *gcc_mdm9607_clocks[] = {
 	[GPLL0] = &gpll0.clkr,
 	[GPLL0_EARLY] = &gpll0_early.clkr,
-	[GPLL0_AO] = &gpll0_ao.clkr,
 	[GPLL1] = &gpll1.clkr,
 	[GPLL1_VOTE] = &gpll1_vote,
 	[GPLL2] = &gpll2.clkr,
@@ -1897,9 +1343,9 @@ static struct clk_regmap *gcc_mdm9607_clocks[] = {
 	[PDM2_CLK_SRC] = &pdm2_clk_src.clkr,
 	[SDCC1_APPS_CLK_SRC] = &sdcc1_apps_clk_src.clkr,
 	[SDCC2_APPS_CLK_SRC] = &sdcc2_apps_clk_src.clkr,
-	[APSS_TCU_CLK_SRC] = &apss_tcu_clk_src.clkr,
 	[USB_HS_SYSTEM_CLK_SRC] = &usb_hs_system_clk_src.clkr,
 	[GCC_BLSP1_AHB_CLK] = &gcc_blsp1_ahb_clk.clkr,
+	[GCC_BLSP1_SLEEP_CLK] = &gcc_blsp1_sleep_clk.clkr,
 	[GCC_BLSP1_QUP1_I2C_APPS_CLK] = &gcc_blsp1_qup1_i2c_apps_clk.clkr,
 	[GCC_BLSP1_QUP1_SPI_APPS_CLK] = &gcc_blsp1_qup1_spi_apps_clk.clkr,
 	[GCC_BLSP1_QUP2_I2C_APPS_CLK] = &gcc_blsp1_qup2_i2c_apps_clk.clkr,
@@ -1943,32 +1389,16 @@ static struct clk_regmap *gcc_mdm9607_clocks[] = {
 	[GCC_QDSS_DAP_CLK] = &gcc_qdss_dap_clk.clkr,
 	[GCC_APSS_AHB_CLK] = &gcc_apss_ahb_clk.clkr,
 	[GCC_APSS_AXI_CLK] = &gcc_apss_axi_clk.clkr,
-	[EMAC_0_SYS_25M_CLK_SRC] = &emac_0_sys_25m_clk_src.clkr,
-	[EMAC_0_TX_CLK_SRC] = &emac_0_tx_clk_src.clkr,
-	[GCC_EMAC_0_125M_CLK] = &gcc_emac_0_125m_clk.clkr,
-	[GCC_EMAC_0_AHB_CLK] = &gcc_emac_0_ahb_clk.clkr,
-	[GCC_EMAC_0_AXI_CLK] = &gcc_emac_0_axi_clk.clkr,
-	[GCC_EMAC_0_SYS_25M_CLK] = &gcc_emac_0_sys_25m_clk.clkr,
-	[GCC_EMAC_0_SYS_CLK] = &gcc_emac_0_sys_clk.clkr,
-	[GCC_EMAC_0_TX_CLK] = &gcc_emac_0_tx_clk.clkr,
-	[GCC_EMAC_0_RX_CLK] = &gcc_emac_0_rx_clk.clkr,
-	[USB_HSIC_CLK_SRC] = &usb_hsic_clk_src.clkr,
-	[USB_HSIC_IO_CAL_CLK_SRC] = &usb_hsic_io_cal_clk_src.clkr,
-	[USB_HSIC_SYSTEM_CLK_SRC] = &usb_hsic_system_clk_src.clkr,
-	[GCC_USB_HSIC_AHB_CLK] = &gcc_usb_hsic_ahb_clk.clkr,
-	[GCC_USB_HSIC_CLK] = &gcc_usb_hsic_clk.clkr,
-	[GCC_USB_HSIC_IO_CAL_CLK] = &gcc_usb_hsic_io_cal_clk.clkr,
-	[GCC_USB_HSIC_IO_CAL_SLEEP_CLK] = &gcc_usb_hsic_io_cal_sleep_clk.clkr,
-	[GCC_USB_HSIC_SYSTEM_CLK] = &gcc_usb_hsic_system_clk.clkr,
-	[GCC_USB2_HS_PHY_ONLY_CLK] = &gcc_usb2_hs_phy_only_clk.clkr,
-	[GCC_QUSB2_PHY_CLK] = &gcc_qusb2_phy_clk.clkr,
+	[GCC_USB_HSIC_CLK_SRC] = &usb_hsic_clk_src.clkr,
+	[GCC_USB_HSIC_IO_CAL_CLK_SRC] = &usb_hsic_io_cal_clk_src.clkr,
+	[GCC_USB_HSIC_SYSTEM_CLK_SRC] = &usb_hsic_system_clk_src.clkr,
 };
 
 static const struct qcom_reset_map gcc_mdm9607_resets[] = {
 	[USB_HS_HSIC_BCR] = { 0x3d05c },
 	[GCC_MSS_RESTART] = { 0x3e000 },
 	[USB_HS_BCR] = { 0x41000 },
-	[USB2_HS_PHY_ONLY_BCR] = { 0x41034 },
+	[USB2_HS_PHY_ONLY_BCR] = { .reg = 0x41034, .udelay = 15 },
 	[QUSB2_PHY_BCR] = { 0x4103c },
 };
 
@@ -1997,14 +1427,6 @@ MODULE_DEVICE_TABLE(of, gcc_mdm9607_match_table);
 static int gcc_mdm9607_probe(struct platform_device *pdev)
 {
 	struct regmap *regmap;
-
-	vdd_dig.regulator[0] = devm_regulator_get(&pdev->dev, "vdd_dig");
-	if (IS_ERR(vdd_dig.regulator[0])) {
-		if (!(PTR_ERR(vdd_dig.regulator[0]) == -EPROBE_DEFER))
-			dev_err(&pdev->dev,
-				"Unable to get vdd_dig regulator\n");
-		return PTR_ERR(vdd_dig.regulator[0]);
-	}
 
 	regmap = qcom_cc_map(pdev, &gcc_mdm9607_desc);
 	if (IS_ERR(regmap))

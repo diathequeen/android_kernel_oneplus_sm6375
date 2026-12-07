@@ -216,11 +216,6 @@ config BLK_MQ_VIRTIO
 	depends on VIRTIO
 	default y
 
-config BLK_MQ_RDMA
-	bool
-	depends on INFINIBAND
-	default y
-
 config BLK_PM
 	def_bool PM
 
@@ -230,11 +225,6 @@ config BLOCK_HOLDER_DEPRECATED
 
 config BLK_MQ_STACKING
 	bool
-
-config BLOCKIO_UX_OPT
-	bool
-	depends on !DEBUG_ATOMIC_SLEEP
-	default y
 
 source "block/Kconfig.iosched"
 

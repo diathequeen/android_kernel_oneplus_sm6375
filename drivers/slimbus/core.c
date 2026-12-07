@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Copyright (c) 2011-2017, The Linux Foundation
- * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/kernel.h>
@@ -161,15 +160,14 @@ static int slim_add_device(struct slim_controller *ctrl,
 	sbdev->ctrl = ctrl;
 	INIT_LIST_HEAD(&sbdev->stream_list);
 	spin_lock_init(&sbdev->stream_list_lock);
-	mutex_init(&ctrl->stream_lock);
 	sbdev->dev.of_node = of_node_get(node);
 	sbdev->dev.fwnode = of_fwnode_handle(node);
 
-	dev_set_name(&sbdev->dev, "%x:%x:%x:%x%s",
+	dev_set_name(&sbdev->dev, "%x:%x:%x:%x",
 				  sbdev->e_addr.manf_id,
 				  sbdev->e_addr.prod_code,
 				  sbdev->e_addr.dev_index,
-				  sbdev->e_addr.instance, EXTRA_CHAR);
+				  sbdev->e_addr.instance);
 
 	return device_register(&sbdev->dev);
 }
@@ -307,23 +305,6 @@ int slim_unregister_controller(struct slim_controller *ctrl)
 }
 EXPORT_SYMBOL_GPL(slim_unregister_controller);
 
-/*
- * slim_vote_for_suspend : initiate immediate suspend.
- * @sb: client handle requesting the address.
- *
- * return zero in case of suspended success.
- */
-int slim_vote_for_suspend(struct slim_device *sbdev)
-{
-	struct slim_controller *ctrl = sbdev->ctrl;
-
-	if (!ctrl)
-		return -EINVAL;
-
-	return ctrl->suspend_slimbus(ctrl);
-}
-EXPORT_SYMBOL(slim_vote_for_suspend);
-
 /**
  * slim_report_absent() - Controller calls this function when a device
  *	reports absent, OR when the device cannot be communicated with
@@ -397,6 +378,8 @@ struct slim_device *slim_get_device(struct slim_controller *ctrl,
 		sbdev = slim_alloc_device(ctrl, e_addr, NULL);
 		if (!sbdev)
 			return ERR_PTR(-ENOMEM);
+
+		get_device(&sbdev->dev);
 	}
 
 	return sbdev;
@@ -445,15 +428,9 @@ EXPORT_SYMBOL_GPL(of_slim_get_device);
 static int slim_device_alloc_laddr(struct slim_device *sbdev,
 				   bool report_present)
 {
-	struct slim_controller *ctrl;
+	struct slim_controller *ctrl = sbdev->ctrl;
 	u8 laddr;
 	int ret;
-
-	ctrl = sbdev->ctrl;
-	if (!ctrl) {
-		pr_err("%s: slim_controller is NULL\n", __func__);
-		return -EINVAL;
-	}
 
 	mutex_lock(&ctrl->lock);
 	if (ctrl->get_laddr) {
@@ -517,33 +494,28 @@ int slim_device_report_present(struct slim_controller *ctrl,
 	int ret;
 
 	ret = pm_runtime_get_sync(ctrl->dev);
-	if (ret < 0) {
-		dev_err(ctrl->dev, "slim %s: PM get_sync failed ret :%d\n",
-			__func__, ret);
-		pm_runtime_put_noidle(ctrl->dev);
-		/* Set device in suspended since resume failed */
-		pm_runtime_set_suspended(ctrl->dev);
-		return ret;
-	}
 
 	if (ctrl->sched.clk_state != SLIM_CLK_ACTIVE) {
 		dev_err(ctrl->dev, "slim ctrl not active,state:%d, ret:%d\n",
 				    ctrl->sched.clk_state, ret);
-		goto slimbus_not_active;
+		goto out_put_rpm;
 	}
 
 	sbdev = slim_get_device(ctrl, e_addr);
-	if (IS_ERR(sbdev))
-		return -ENODEV;
+	if (IS_ERR(sbdev)) {
+		ret = -ENODEV;
+		goto out_put_rpm;
+	}
 
 	if (sbdev->is_laddr_valid) {
 		*laddr = sbdev->laddr;
-		return 0;
+		ret = 0;
+	} else {
+		ret = slim_device_alloc_laddr(sbdev, true);
 	}
 
-	ret = slim_device_alloc_laddr(sbdev, true);
-
-slimbus_not_active:
+	put_device(&sbdev->dev);
+out_put_rpm:
 	pm_runtime_mark_last_busy(ctrl->dev);
 	pm_runtime_put_autosuspend(ctrl->dev);
 	return ret;
