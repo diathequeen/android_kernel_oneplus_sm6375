@@ -1,1 +1,1 @@
-../../../modules-sm6375/oplus/kernel/cpu/cpufreq_health/cpufreq_health.h
+../../../sm6375-modules/oplus/kernel/cpu/cpufreq_health/cpufreq_health.h

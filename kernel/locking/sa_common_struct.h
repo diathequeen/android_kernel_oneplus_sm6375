@@ -1,1 +1,1 @@
-../../../modules-sm6375/oplus/kernel/cpu/sched/sched_assist/sa_common_struct.h
+../../../sm6375-modules/oplus/kernel/cpu/sched/sched_assist/sa_common_struct.h

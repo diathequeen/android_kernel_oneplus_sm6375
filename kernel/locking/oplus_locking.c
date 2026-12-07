@@ -1,1 +1,1 @@
-../../../modules-sm6375/oplus/kernel/synchronize/oplus_locking.c
+../../../sm6375-modules/oplus/kernel/synchronize/oplus_locking.c

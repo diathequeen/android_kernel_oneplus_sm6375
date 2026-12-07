@@ -1,1 +1,1 @@
-../../../../modules-sm6375/oplus/kernel/device_info/device_info/device_info.h
+../../../../sm6375-modules/oplus/kernel/device_info/device_info/device_info.h

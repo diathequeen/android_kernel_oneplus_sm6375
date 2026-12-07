@@ -1,1 +1,1 @@
-../../../../modules-sm6375/oplus/kernel/touchpanel/kernelFwUpdate/kernelFwUpdate.h
+../../../../sm6375-modules/oplus/kernel/touchpanel/kernelFwUpdate/kernelFwUpdate.h

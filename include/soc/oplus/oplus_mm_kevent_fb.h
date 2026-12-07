@@ -1,1 +1,1 @@
-../../../../modules-sm6375/oplus/kernel/multimedia/feedback/oplus_mm_kevent_fb.h
+../../../../sm6375-modules/oplus/kernel/multimedia/feedback/oplus_mm_kevent_fb.h
